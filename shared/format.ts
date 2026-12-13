@@ -1,0 +1,44 @@
+export function formatMemory(rssKb: number): string {
+  if (rssKb >= 1024 * 1024) {
+    return `${(rssKb / (1024 * 1024)).toFixed(1)} GB`;
+  }
+  if (rssKb >= 1024) {
+    return `${Math.round(rssKb / 1024)} MB`;
+  }
+  return `${Math.max(0, Math.round(rssKb))} KB`;
+}
+
+export function formatCpu(cpuPercent: number): string {
+  if (cpuPercent >= 10) return `${Math.round(cpuPercent)}%`;
+  return `${cpuPercent.toFixed(1)}%`;
+}
+
+export function formatCompactDuration(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  if (clamped >= 86400) {
+    const days = Math.floor(clamped / 86400);
+    const hours = Math.floor((clamped % 86400) / 3600);
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  const hours = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${Math.max(1, mins)}m`;
+}
+
+export function formatElapsedHms(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (days > 0) return `${pad(days)}-${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+  if (hours > 0) return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+  return `${pad(mins)}:${pad(secs)}`;
+}
+
+export function formatOutputAge(seconds: number): string {
+  if (seconds < 60) return `${seconds}s ago`;
+  return `${formatCompactDuration(seconds)} ago`;
+}

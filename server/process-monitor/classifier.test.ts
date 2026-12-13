@@ -1,0 +1,413 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { ProcessInspector, ObservedProcess } from "../platform/types";
+import { attributeProcesses, type StickyAttributionRecord } from "./attribution";
+import { ProcessActivityTracker } from "./idle";
+import { compileCommandPatterns, matchesAnyPattern } from "./patterns";
+import { SnapshotService, type SnapshotBundle } from "./snapshot";
+import { executeStop } from "./stop";
+
+function makeProc(overrides: Partial<ObservedProcess> = {}): ObservedProcess {
+  return {
+    pid: 5000,
+    ppid: 1,
+    startedAtMs: 1_700_000_000_000,
+    orphaned: false,
+    executable: "node",
+    commandLine: "node worker.js",
+    displayCommand: "node worker.js",
+    rssKb: 50_000,
+    elapsed: "01:30:00",
+    elapsedSeconds: 5400,
+    cpuTimeMs: 1000,
+    reportedCpuPercent: 0,
+    state: "S",
+    stateFlag: null,
+    paseoEnv: null,
+    cwd: null,
+    ...overrides,
+  };
+}
+
+describe("pattern matching", () => {
+  it("splits strictly on newlines and strips stateful g/y regex flags", () => {
+    const matchers = compileCommandPatterns("/secret-lease\\s+_serve/gi\n/foo{1,3}/y");
+    assert.equal(matchers.length, 2);
+    // Must match consistently on every consecutive call (no lastIndex alternation).
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(matchesAnyPattern(matchers, "python3 secret-lease _serve", "python3"), true);
+      assert.equal(matchesAnyPattern(matchers, "foo", "foo"), true);
+    }
+  });
+
+  it("caches compiled pattern arrays for identical raw strings", () => {
+    const first = compileCommandPatterns("tmux\nwatchman");
+    const second = compileCommandPatterns("tmux\nwatchman");
+    assert.strictEqual(first, second);
+  });
+});
+
+describe("snapshot details caching", () => {
+  it("reuses cached process details across non-forced scans and bypasses on forceRefresh", async () => {
+    let inspectCalls = 0;
+    const proc = makeProc({
+      pid: 7777,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+    });
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        return [proc];
+      },
+      async inspectDetails(refs) {
+        inspectCalls += 1;
+        return new Map(
+          refs.map((r) => [r.pid, { listeningPorts: ["3000"], lastOutputAgoSeconds: 5 }]),
+        );
+      },
+      async stopProcess() {
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_1",
+                name: "App",
+                projectDisplayName: "acme",
+                workspaceDirectory: "/tmp/app",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+      agents: {
+        async list() {
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "agt_1",
+                  workspaceId: "wks_1",
+                  title: "Fix bug",
+                  status: "running",
+                  archivedAt: null,
+                },
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    } as never;
+
+    const service = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "",
+      allowStalePatterns: "",
+      staleIdleMinutes: 60,
+    }));
+
+    const first = await service.getSnapshot(fakePaseo, false);
+    assert.equal(inspectCalls, 1);
+    assert.deepEqual(first.processByPid.get(7777)?.item.listeningPorts, ["3000"]);
+
+    service.invalidate();
+    const second = await service.getSnapshot(fakePaseo, false);
+    assert.equal(inspectCalls, 1);
+    assert.deepEqual(second.processByPid.get(7777)?.item.listeningPorts, ["3000"]);
+
+    await service.getSnapshot(fakePaseo, true);
+    assert.equal(inspectCalls, 2);
+  });
+});
+
+describe("attribution & sticky tracking", () => {
+  it("preserves attribution via sticky map after parent exits and marks direct agent root", () => {
+    const sticky = new Map<number, StickyAttributionRecord>();
+    const workspaces = new Map([
+      [
+        "wks_1",
+        {
+          id: "wks_1",
+          name: "App",
+          projectName: "acme",
+          directory: "/tmp/app",
+          realDirectory: "/tmp/app",
+          archived: false,
+        },
+      ],
+    ]);
+    const agents = new Map([
+      ["agt_1", { id: "agt_1", workspaceId: "wks_1", title: "Fix bug", status: "idle", archivedAt: null }],
+    ]);
+
+    const parent = makeProc({
+      pid: 6001,
+      ppid: 1,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+    });
+    const child = makeProc({
+      pid: 6002,
+      ppid: 6001,
+      paseoEnv: null, // env -i scrubbed child
+      commandLine: "esbuild --service",
+      displayCommand: "esbuild --service",
+    });
+
+    const first = attributeProcesses({
+      observed: [parent, child],
+      workspaces,
+      agents,
+      stickyByPid: sticky,
+      ignoreMatchers: [],
+      exemptMatchers: compileCommandPatterns("tmux"),
+      platform: "darwin",
+    });
+    assert.equal(first.length, 2);
+    assert.equal(first.find((a) => a.proc.pid === 6001)!.isDirectAgentRoot, true);
+    assert.equal(first.find((a) => a.proc.pid === 6002)!.attribution, "ppid");
+    assert.equal(first.find((a) => a.proc.pid === 6002)!.isDirectAgentRoot, false);
+
+    // Parent exits; child reparented to PID 1 should stay attributed via sticky record.
+    const second = attributeProcesses({
+      observed: [{ ...child, ppid: 1, orphaned: true }],
+      workspaces,
+      agents,
+      stickyByPid: sticky,
+      ignoreMatchers: [],
+      exemptMatchers: [],
+      platform: "darwin",
+    });
+    assert.equal(second.length, 1);
+    assert.equal(second[0]!.agentId, "agt_1");
+  });
+});
+
+describe("ProcessActivityTracker", () => {
+  it("requires two consecutive uninterruptible samples before flagging hung I/O", () => {
+    const tracker = new ProcessActivityTracker();
+    const proc = makeProc({ state: "D", stateFlag: "uninterruptible", elapsedSeconds: 120 });
+
+    const s1 = tracker.evaluate({
+      proc,
+      nowMs: 1_700_000_120_000,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(s1.stale, false);
+
+    const s2 = tracker.evaluate({
+      proc,
+      nowMs: 1_700_000_125_000,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(s2.stale, true);
+    assert.equal(s2.staleLabel, "hung I/O");
+  });
+
+  it("exempts active TCP listeners, exempt utilities, and fresh processes redirected to old log files", () => {
+    const tracker = new ProcessActivityTracker();
+    const devServer = makeProc({ pid: 7001, elapsedSeconds: 10_000, cpuTimeMs: 500 });
+    const listenerRes = tracker.evaluate({
+      proc: devServer,
+      nowMs: 1_700_010_000_000,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [":3000"],
+      lastOutputAgoSeconds: 7200,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(listenerRes.stale, false);
+
+    // Fresh process (30s old) appending to a 3h-old log file must not be flagged "no output 3h".
+    const fresh = makeProc({ pid: 7002, elapsedSeconds: 30, cpuTimeMs: 10 });
+    const freshRes = tracker.evaluate({
+      proc: fresh,
+      nowMs: 1_700_010_000_000,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: 10_800,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(freshRes.stale, false);
+  });
+
+  it("computes delta CPU% across samples", () => {
+    const tracker = new ProcessActivityTracker();
+    const base = makeProc({ pid: 7003, cpuTimeMs: 1000, reportedCpuPercent: null });
+    tracker.evaluate({
+      proc: base,
+      nowMs: 1_700_000_000_000,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      staleIdleMinutes: 60,
+    });
+    const next = tracker.evaluate({
+      proc: { ...base, cpuTimeMs: 1500 }, // 500ms CPU over 2000ms wall = 25%
+      nowMs: 1_700_000_002_000,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(next.cpuPercent, 25);
+  });
+});
+
+describe("executeStop safety", () => {
+  it("refuses PID reuse and excludes cwd-only / non-bulkStoppable rows from bulk idle stop", async () => {
+    const stoppedPids: number[] = [];
+    const fakeInspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        return [];
+      },
+      async inspectDetails() {
+        return new Map();
+      },
+      async stopProcess(ref) {
+        stoppedPids.push(ref.pid);
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+
+    const cwdItem = {
+      pid: 8001,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent: 0,
+      rssKb: 10_000,
+      elapsed: "03:00:00",
+      elapsedSeconds: 10_800,
+      state: "S",
+      stateFlag: null,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      command: "vim notes.md",
+      attribution: "cwd" as const,
+      detached: true,
+      stale: true,
+      staleLabel: "idle 3h",
+      bulkStoppable: false,
+    };
+
+    const envItem = {
+      ...cwdItem,
+      pid: 8002,
+      startedAtMs: 1_700_000_500_000,
+      command: "esbuild --service",
+      attribution: "env" as const,
+      bulkStoppable: true,
+    };
+
+    const bundle: SnapshotBundle = {
+      completedAtMs: Date.now(),
+      data: {
+        capturedAt: new Date().toISOString(),
+        capabilities: fakeInspector.capabilities,
+        totalCpuPercent: 0,
+        totalRssKb: 20_000,
+        totalProcessCount: 2,
+        lingeringProcessCount: 0,
+        lingeringRssKb: 0,
+        staleProcessCount: 2,
+        lingeringSessions: [],
+        unknownSessions: [],
+        activeWorkspaces: [
+          {
+            workspaceId: "wks_1",
+            projectName: "acme",
+            workspaceName: "App",
+            cpuPercent: 0,
+            rssKb: 20_000,
+            processCount: 2,
+            lingeringCount: 0,
+            staleCount: 2,
+            tabs: [
+              {
+                id: "tab_1",
+                kind: "agent",
+                agentId: "agt_1",
+                workspaceId: "wks_1",
+                title: "Tab",
+                subtitle: null,
+                status: "idle",
+                lingering: false,
+                unknown: false,
+                staleCount: 2,
+                cpuPercent: 0,
+                rssKb: 20_000,
+                processes: [cwdItem, envItem],
+              },
+            ],
+          },
+        ],
+      },
+      processByPid: new Map([
+        [8001, { item: cwdItem, cwd: null, workspaceId: "wks_1", sessionTitle: "Tab" }],
+        [8002, { item: envItem, cwd: null, workspaceId: "wks_1", sessionTitle: "Tab" }],
+      ]),
+    };
+
+    // Bulk idle stop must stop 8002 (env) and skip 8001 (cwd-only).
+    const idleRes = await executeStop({ scope: "idle", snapshot: bundle, inspector: fakeInspector });
+    assert.deepEqual(idleRes.stopped, [8002]);
+    assert.deepEqual(stoppedPids, [8002]);
+
+    // Explicit stop with mismatched startedAtMs (reused PID) must fail safely.
+    const reuseRes = await executeStop({
+      scope: "pids",
+      targets: [{ pid: 8002, startedAtMs: 1_600_000_000_000 }],
+      snapshot: bundle,
+      inspector: fakeInspector,
+    });
+    assert.equal(reuseRes.stopped.length, 0);
+    assert.equal(reuseRes.failed.length, 1);
+    assert.match(reuseRes.failed[0]!.error, /reused/i);
+  });
+});

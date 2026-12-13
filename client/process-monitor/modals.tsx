@@ -1,0 +1,495 @@
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Pressable, Text, View } from "react-native";
+import { formatCpu, formatMemory, formatOutputAge } from "../../shared/format";
+import type {
+  AgentProcessGroup,
+  InvestigatorOption,
+  PlatformCapabilities,
+  ProcessItem,
+  ProcessRef,
+} from "../../shared/process-monitor";
+import { MONO_FONT } from "../ui/mono";
+import {
+  type BreadcrumbItem,
+  DetailRow,
+  HierarchyBreadcrumb,
+  QuietButton,
+  type ThemeColors,
+  attributionLabel,
+  pluralize,
+  tabIconName,
+} from "./components";
+
+export interface ProcessHierarchy {
+  projectName: string | null;
+  workspaceName: string | null;
+  workspaceId: string | null;
+  sessionTitle: string;
+  sessionKind: AgentProcessGroup["kind"];
+  isLingering: boolean;
+  isUnknown?: boolean;
+}
+
+export interface ProcessDetailTarget extends ProcessHierarchy {
+  proc: ProcessItem;
+}
+
+export interface InvestigateConfirmTarget {
+  key: string;
+  targets: ProcessRef[];
+  workspaceId: string | null;
+  sessionTitle: string;
+  targetLabel: string;
+}
+
+export function ProcessDetailsModal({
+  target,
+  capabilities,
+  stopping,
+  investigating,
+  colors,
+  onClose,
+  onInvestigate,
+  onStop,
+}: {
+  target: ProcessDetailTarget | null;
+  capabilities: PlatformCapabilities | null;
+  stopping: boolean;
+  investigating: boolean;
+  colors: ThemeColors;
+  onClose: () => void;
+  onInvestigate: (next: InvestigateConfirmTarget) => void;
+  onStop: (target: ProcessDetailTarget) => void;
+}) {
+  const stopVerb = capabilities?.gracefulStop === false ? "End" : "Stop";
+  const isZombie = target?.proc.stateFlag === "zombie";
+
+  return (
+    <Modal
+      title="Process Details"
+      icon={<Icon name="Terminal" size={18} color={colors.foreground} />}
+      open={target !== null}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Modal.Content scrollable>
+        {target ? (
+          <View style={{ gap: 14 }}>
+            <HierarchyBreadcrumb
+              colors={colors}
+              crumbs={(() => {
+                const crumbs: BreadcrumbItem[] = [];
+                if (target.isLingering) {
+                  crumbs.push({
+                    icon: "AlertTriangle",
+                    label: "Residual",
+                    tone: "warning",
+                  });
+                } else if (target.isUnknown) {
+                  crumbs.push({ icon: "HelpCircle", label: "Unknown session" });
+                }
+                if (target.projectName) {
+                  crumbs.push({ icon: "FolderGit2", label: target.projectName });
+                }
+                if (target.workspaceName) {
+                  crumbs.push({ icon: "Layers", label: target.workspaceName });
+                }
+                if (target.sessionTitle && target.sessionTitle !== target.workspaceName) {
+                  crumbs.push({
+                    icon: tabIconName(target.sessionKind),
+                    label: target.sessionTitle,
+                  });
+                }
+                return crumbs;
+              })()}
+            />
+
+            <View
+              style={{
+                padding: 10,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface1,
+              }}
+            >
+              <Text
+                selectable
+                style={{
+                  color: colors.foreground,
+                  fontSize: 12,
+                  fontFamily: MONO_FONT,
+                }}
+              >
+                {target.proc.command}
+              </Text>
+            </View>
+
+            <View>
+              <DetailRow label="PID" value={String(target.proc.pid)} mono colors={colors} />
+              <DetailRow label="Parent PID" value={String(target.proc.ppid)} mono colors={colors} />
+              <DetailRow label="Memory" value={formatMemory(target.proc.rssKb)} colors={colors} />
+              <DetailRow label="CPU" value={formatCpu(target.proc.cpuPercent)} colors={colors} />
+              <DetailRow label="Uptime" value={target.proc.elapsed} mono colors={colors} />
+              {capabilities?.state !== false && target.proc.state ? (
+                <DetailRow
+                  label="State"
+                  value={
+                    target.proc.stateFlag
+                      ? `${target.proc.state} (${target.proc.stateFlag})`
+                      : target.proc.state
+                  }
+                  tone={target.proc.stateFlag ? "warning" : "default"}
+                  mono
+                  colors={colors}
+                />
+              ) : null}
+              {target.proc.stale && target.proc.staleLabel ? (
+                <DetailRow
+                  label="Flag"
+                  value={target.proc.staleLabel}
+                  tone="warning"
+                  colors={colors}
+                />
+              ) : null}
+              {capabilities?.ports !== false && target.proc.listeningPorts.length > 0 ? (
+                <DetailRow
+                  label="Listening ports"
+                  value={target.proc.listeningPorts.map((p) => p.replace(/^:/, "")).join(", ")}
+                  mono
+                  colors={colors}
+                />
+              ) : null}
+              {capabilities?.outputAge !== false && target.proc.lastOutputAgoSeconds !== null ? (
+                <DetailRow
+                  label="Last log output"
+                  value={formatOutputAge(target.proc.lastOutputAgoSeconds)}
+                  colors={colors}
+                />
+              ) : null}
+              <DetailRow
+                label="Tracked via"
+                value={attributionLabel(target.proc.attribution)}
+                colors={colors}
+              />
+              {target.proc.detached ? (
+                <DetailRow label="Detached" value="Yes" tone="warning" colors={colors} />
+              ) : null}
+            </View>
+
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 8,
+                paddingTop: 4,
+              }}
+            >
+              <QuietButton
+                label="Investigate"
+                disabled={investigating}
+                colors={colors}
+                onPress={() =>
+                  onInvestigate({
+                    key: `pid:${target.proc.pid}`,
+                    targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
+                    workspaceId: target.workspaceId,
+                    sessionTitle: target.sessionTitle,
+                    targetLabel: target.proc.command,
+                  })
+                }
+              />
+              {!isZombie ? (
+                <QuietButton
+                  label={stopVerb}
+                  tone={target.isLingering ? "danger" : "default"}
+                  disabled={stopping}
+                  colors={colors}
+                  onPress={() => onStop(target)}
+                />
+              ) : null}
+            </View>
+          </View>
+        ) : null}
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+export function InvestigateConfirmModal({
+  target,
+  selectedProvider,
+  modelPickerOpen,
+  loadingOptions,
+  investigating,
+  investigatorOptions,
+  colors,
+  onSelectProvider,
+  onTogglePicker,
+  onClose,
+  onConfirm,
+}: {
+  target: InvestigateConfirmTarget | null;
+  selectedProvider: string;
+  modelPickerOpen: boolean;
+  loadingOptions: boolean;
+  investigating: boolean;
+  investigatorOptions: { defaultProvider: string; options: InvestigatorOption[] };
+  colors: ThemeColors;
+  onSelectProvider: (value: string) => void;
+  onTogglePicker: () => void;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const defaultEntry = investigatorOptions.options.find(
+    (o) => o.value === investigatorOptions.defaultProvider,
+  );
+  const defaultLabel = investigatorOptions.defaultProvider
+    ? `Plugin default (${defaultEntry?.label ?? investigatorOptions.defaultProvider})`
+    : "Plugin default (auto)";
+
+  const selectedLabel =
+    selectedProvider === investigatorOptions.defaultProvider
+      ? defaultLabel
+      : investigatorOptions.options.find((o) => o.value === selectedProvider)?.label ??
+        selectedProvider;
+
+  return (
+    <Modal
+      title="Investigate with agent?"
+      icon={<Icon name="Search" size={18} color={colors.foreground} />}
+      open={target !== null}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Modal.Content scrollable>
+        {target ? (
+          <View style={{ gap: 14 }}>
+            <Text style={{ color: colors.foreground, fontSize: 13 }}>
+              Start an agent to inspect{" "}
+              <Text style={{ fontWeight: "600", fontFamily: MONO_FONT }}>{target.targetLabel}</Text>{" "}
+              and advise whether to keep or stop it. Process metadata is sent to the selected model
+              provider.
+            </Text>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+                Agent model
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Select agent model"
+                onPress={onTogglePicker}
+              >
+                {({ pressed }) => (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface1,
+                      opacity: pressed ? 0.78 : 1,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: colors.foreground, fontSize: 12, flex: 1 }}
+                    >
+                      {loadingOptions && investigatorOptions.options.length === 0
+                        ? "Loading models..."
+                        : selectedLabel}
+                    </Text>
+                    <Icon
+                      name={modelPickerOpen ? "ChevronUp" : "ChevronDown"}
+                      size={14}
+                      color={colors.foregroundMuted}
+                    />
+                  </View>
+                )}
+              </Pressable>
+
+              {modelPickerOpen ? (
+                <View
+                  style={{
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface1,
+                    maxHeight: 200,
+                    overflow: "hidden",
+                  }}
+                >
+                  <ScrollView style={{ maxHeight: 200 }}>
+                    {[
+                      { value: investigatorOptions.defaultProvider, label: defaultLabel },
+                      ...investigatorOptions.options.filter(
+                        (o) => o.value !== investigatorOptions.defaultProvider,
+                      ),
+                    ].map((option, idx) => {
+                      const isSelected = selectedProvider === option.value;
+                      return (
+                        <Pressable
+                          key={option.value || "__default__"}
+                          accessibilityRole="button"
+                          onPress={() => onSelectProvider(option.value)}
+                        >
+                          {({ pressed }) => (
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                paddingHorizontal: 10,
+                                paddingVertical: 8,
+                                borderTopWidth: idx > 0 ? 1 : 0,
+                                borderTopColor: colors.border,
+                                backgroundColor:
+                                  isSelected || pressed ? colors.surface2 : "transparent",
+                              }}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  color: colors.foreground,
+                                  fontSize: 12,
+                                  fontWeight: isSelected ? "600" : "400",
+                                  flex: 1,
+                                }}
+                              >
+                                {option.label}
+                              </Text>
+                              {isSelected ? (
+                                <Icon name="Check" size={13} color={colors.foreground} />
+                              ) : null}
+                            </View>
+                          )}
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+              ) : null}
+            </View>
+
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 8,
+                paddingTop: 4,
+              }}
+            >
+              <QuietButton label="Cancel" disabled={investigating} colors={colors} onPress={onClose} />
+              <QuietButton
+                label={investigating ? "Starting..." : "Confirm"}
+                disabled={investigating}
+                colors={colors}
+                onPress={onConfirm}
+              />
+            </View>
+          </View>
+        ) : null}
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+export function StopIdleConfirmModal({
+  open,
+  idleProcesses,
+  gracefulStop,
+  busy,
+  colors,
+  onClose,
+  onConfirm,
+}: {
+  open: boolean;
+  idleProcesses: readonly ProcessItem[];
+  gracefulStop: boolean;
+  busy: boolean;
+  colors: ThemeColors;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const preview = idleProcesses.slice(0, 5);
+  const extra = Math.max(0, idleProcesses.length - preview.length);
+  const verb = gracefulStop ? "Sends SIGTERM to" : "Ends";
+
+  return (
+    <Modal
+      title={gracefulStop ? "Stop idle processes?" : "End idle processes?"}
+      icon={<Icon name="AlertTriangle" size={18} color={colors.statusWarning} />}
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Modal.Content scrollable>
+        <View style={{ gap: 12 }}>
+          <Text style={{ color: colors.foreground, fontSize: 13 }}>
+            {verb} {pluralize(idleProcesses.length, "idle process", "idle processes")} in active
+            workspaces.
+          </Text>
+
+          {preview.length > 0 ? (
+            <View
+              style={{
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface1,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                gap: 4,
+              }}
+            >
+              {preview.map((p) => (
+                <Text
+                  key={p.pid}
+                  numberOfLines={1}
+                  style={{ color: colors.foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}
+                >
+                  {p.command}
+                </Text>
+              ))}
+              {extra > 0 ? (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                  +{extra} more
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "flex-end",
+              gap: 8,
+            }}
+          >
+            <QuietButton label="Cancel" colors={colors} onPress={onClose} />
+            <QuietButton
+              label={gracefulStop ? "Stop" : "End"}
+              tone="danger"
+              disabled={busy}
+              colors={colors}
+              onPress={onConfirm}
+            />
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
