@@ -102,6 +102,7 @@ export class ProcessActivityTracker {
     isDirectAgentRoot: boolean;
     exempt: boolean;
     listeningPorts: readonly string[];
+    hasListeningDescendant?: boolean;
     lastOutputAgoSeconds: number | null;
     staleIdleMinutes: number;
   }): StaleEvaluation {
@@ -112,6 +113,7 @@ export class ProcessActivityTracker {
       isDirectAgentRoot,
       exempt,
       listeningPorts,
+      hasListeningDescendant = false,
       lastOutputAgoSeconds,
       staleIdleMinutes,
     } = params;
@@ -183,8 +185,8 @@ export class ProcessActivityTracker {
       return { cpuPercent, stale: false, staleLabel: null };
     }
 
-    // Active TCP listeners (dev servers, local proxies) are expected to sit quiet between requests.
-    if (listeningPorts.length > 0) {
+    // Active TCP listeners (dev servers, local proxies) and their parent wrappers naturally sit quiet.
+    if (listeningPorts.length > 0 || hasListeningDescendant) {
       return { cpuPercent, stale: false, staleLabel: null };
     }
 

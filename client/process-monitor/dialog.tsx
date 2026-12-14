@@ -14,7 +14,7 @@ import {
   useToast,
   WorkspaceRowBadge,
 } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AgentProcessGroup,
@@ -34,7 +34,6 @@ import {
   isSameScope,
 } from "../../shared/process-monitor/scope";
 import { MONO_FONT } from "../ui/mono";
-import { attachNativeHoverTitle } from "../web";
 import {
   MetricColumns,
   QuietButton,
@@ -113,6 +112,8 @@ function SessionProcessesBody({
 
   const [detailTarget, setDetailTarget] = useState<ProcessDetailTarget | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<InvestigateConfirmTarget | null>(null);
+  const [hoveredProcKey, setHoveredProcKey] = useState<string | null>(null);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
   const [residualInfoOpen, setResidualInfoOpen] = useState(false);
   const [confirmStopIdleOpen, setConfirmStopIdleOpen] = useState(false);
@@ -356,50 +357,113 @@ function SessionProcessesBody({
     }
   }
 
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    };
+  }, []);
+
+  function scheduleCommandHover(procKey: string) {
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = setTimeout(() => {
+      setHoveredProcKey(procKey);
+    }, 150);
+  }
+
+  function clearCommandHover(procKey?: string) {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoveredProcKey((prev) => (!procKey || prev === procKey ? null : prev));
+  }
+
   function renderProcessRow(proc: ProcessItem, context: ProcessHierarchy) {
+    const rowKey = `${proc.pid}:${proc.startedAtMs}`;
     const busy = stoppingPids.has(proc.pid);
     const investigateKey = `pid:${proc.pid}`;
     const investigating = investigatingKey === investigateKey;
     const isZombie = proc.stateFlag === "zombie";
+    const fullCommand = proc.fullCommand || proc.command;
+    const hasHoverTooltip = fullCommand !== proc.command || proc.command.length > 26;
+    const isHovered = hasHoverTooltip && hoveredProcKey === rowKey;
 
     return (
       <View
-        key={`${proc.pid}:${proc.startedAtMs}`}
+        key={rowKey}
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 10,
           paddingVertical: 5,
+          zIndex: isHovered ? 50 : 1,
         }}
       >
-        <Pressable
-          ref={(node) => attachNativeHoverTitle(node, proc.fullCommand || proc.command)}
-          accessibilityRole="button"
-          accessibilityLabel={`View details for ${proc.command}`}
-          onPress={() => setDetailTarget({ proc, ...context })}
-          style={{ flex: 1, minWidth: 0, gap: 2 }}
-        >
-          {({ pressed }) => (
-            <View style={{ opacity: pressed ? 0.72 : 1, gap: 2 }}>
+        <View style={{ position: "relative", flex: 1, minWidth: 0 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`View details for ${proc.command}`}
+            onHoverIn={hasHoverTooltip ? () => scheduleCommandHover(rowKey) : undefined}
+            onHoverOut={hasHoverTooltip ? () => clearCommandHover(rowKey) : undefined}
+            onPress={() => {
+              clearCommandHover();
+              setDetailTarget({ proc, ...context });
+            }}
+            style={{ flex: 1, minWidth: 0, gap: 2 }}
+          >
+            {({ pressed }) => (
+              <View style={{ opacity: pressed ? 0.72 : 1, gap: 2 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foreground,
+                    fontSize: 12,
+                    fontFamily: MONO_FONT,
+                  }}
+                >
+                  {proc.command}
+                </Text>
+                {proc.stale && proc.staleLabel ? (
+                  <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11 }}>
+                    {proc.staleLabel}
+                  </Text>
+                ) : null}
+              </View>
+            )}
+          </Pressable>
+
+          {isHovered ? (
+            <View
+              pointerEvents="none"
+              style={{
+                position: "absolute",
+                bottom: "100%",
+                left: 0,
+                marginBottom: 4,
+                minWidth: 220,
+                maxWidth: 440,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface1,
+                zIndex: 60,
+              }}
+            >
               <Text
-                numberOfLines={1}
                 style={{
                   color: colors.foreground,
-                  fontSize: 12,
+                  fontSize: 11,
                   fontFamily: MONO_FONT,
                 }}
               >
-                {proc.command}
+                {fullCommand}
               </Text>
-              {proc.stale && proc.staleLabel ? (
-                <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11 }}>
-                  {proc.staleLabel}
-                </Text>
-              ) : null}
             </View>
-          )}
-        </Pressable>
+          ) : null}
+        </View>
 
         <MetricColumns
           memory={formatMemory(proc.rssKb)}
@@ -456,6 +520,10 @@ function SessionProcessesBody({
       (scope.kind === "workspace" && session.workspaceId === scope.workspaceId);
     const isExpanded = expandedLingering[session.id] ?? defaultExpanded;
 
+    const containsHover =
+      hoveredProcKey !== null &&
+      session.processes.some((p) => `${p.pid}:${p.startedAtMs}` === hoveredProcKey);
+
     return (
       <View
         key={`session-${session.id}`}
@@ -469,6 +537,7 @@ function SessionProcessesBody({
           paddingVertical: 10,
           paddingHorizontal: 12,
           gap: 8,
+          zIndex: containsHover ? 30 : 1,
         }}
       >
         <View
@@ -587,6 +656,10 @@ function SessionProcessesBody({
     const isWorkspaceRow = options?.asWorkspaceRow ?? false;
     const title = isWorkspaceRow ? ws.workspaceName : tab.title;
 
+    const containsHover =
+      hoveredProcKey !== null &&
+      tab.processes.some((p) => `${p.pid}:${p.startedAtMs}` === hoveredProcKey);
+
     return (
       <View
         key={isWorkspaceRow ? `ws-${ws.workspaceId}` : `tab-${tab.id}`}
@@ -597,6 +670,7 @@ function SessionProcessesBody({
               ? {}
               : { paddingVertical: 6 }),
           gap: 6,
+          zIndex: containsHover ? 30 : 1,
         }}
       >
         <View
@@ -778,8 +852,15 @@ function SessionProcessesBody({
     const canFilterProject =
       Boolean(group.projectName) &&
       !(scope.kind === "project" && scope.projectName === group.projectName);
+    const containsHover =
+      hoveredProcKey !== null &&
+      group.workspaces.some((ws) =>
+        ws.tabs.some((tab) =>
+          tab.processes.some((p) => `${p.pid}:${p.startedAtMs}` === hoveredProcKey),
+        ),
+      );
     return (
-      <View key={`proj-${group.key}`}>
+      <View key={`proj-${group.key}`} style={{ zIndex: containsHover ? 30 : 1 }}>
         {hasProjectTab ? (
           <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
             <Pressable
