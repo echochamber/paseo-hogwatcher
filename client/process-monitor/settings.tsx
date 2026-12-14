@@ -28,6 +28,26 @@ const IDLE_THRESHOLD_OPTIONS: readonly SelectOption[] = [
   { value: "0", label: "Off" },
 ];
 
+const BADGE_MEMORY_OPTIONS: readonly SelectOption[] = [
+  { value: "0", label: "Always" },
+  { value: "10", label: "10 MB+" },
+  { value: "50", label: "50 MB+" },
+  { value: "100", label: "100 MB+" },
+  { value: "250", label: "250 MB+" },
+  { value: "500", label: "500 MB+" },
+  { value: "-1", label: "Off" },
+];
+
+const BADGE_CPU_OPTIONS: readonly SelectOption[] = [
+  { value: "0", label: "Always" },
+  { value: "5", label: "5%+" },
+  { value: "10", label: "10%+" },
+  { value: "25", label: "25%+" },
+  { value: "50", label: "50%+" },
+  { value: "100", label: "100%+" },
+  { value: "-1", label: "Off" },
+];
+
 const FALLBACK_MODE_OPTIONS: readonly SelectOption[] = [
   { value: "plan", label: "Plan" },
   { value: "read-only", label: "Read-only" },
@@ -291,6 +311,8 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
   const [allowStalePatterns, setAllowStalePatterns] = useState("");
   const [staleIdleMinutes, setStaleIdleMinutes] = useState("60");
   const [showWorkspaceMemoryBadge, setShowWorkspaceMemoryBadge] = useState(true);
+  const [badgeMinMemoryMb, setBadgeMinMemoryMb] = useState("50");
+  const [badgeMinCpuPercent, setBadgeMinCpuPercent] = useState("10");
   const [enableAgentTool, setEnableAgentTool] = useState(false);
 
   const [editingField, setEditingField] = useState<ModalEditorField | null>(null);
@@ -338,6 +360,8 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
     setAllowStalePatterns(settings.values.allowStalePatterns);
     setStaleIdleMinutes(String(settings.values.staleIdleMinutes));
     setShowWorkspaceMemoryBadge(settings.values.showWorkspaceMemoryBadge);
+    setBadgeMinMemoryMb(String(settings.values.workspaceBadgeMinMemoryMb));
+    setBadgeMinCpuPercent(String(settings.values.workspaceBadgeMinCpuPercent));
     setEnableAgentTool(settings.values.enableAgentTool);
   }, [settings.status, readyRevision]);
 
@@ -432,6 +456,10 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
   const revision = settings.revision;
   const parsedIdleMinutes = Number(staleIdleMinutes);
   const effectiveIdleMinutes = Number.isFinite(parsedIdleMinutes) ? parsedIdleMinutes : 60;
+  const parsedMinMemMb = Number(badgeMinMemoryMb);
+  const effectiveMinMemMb = Number.isFinite(parsedMinMemMb) ? parsedMinMemMb : 50;
+  const parsedMinCpuPct = Number(badgeMinCpuPercent);
+  const effectiveMinCpuPct = Number.isFinite(parsedMinCpuPct) ? parsedMinCpuPct : 10;
 
   async function savePatch(
     patch: Partial<{
@@ -443,6 +471,8 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
       allowStalePatterns: string;
       staleIdleMinutes: number;
       showWorkspaceMemoryBadge: boolean;
+      workspaceBadgeMinMemoryMb: number;
+      workspaceBadgeMinCpuPercent: number;
       enableAgentTool: boolean;
     }>,
     showToast = false,
@@ -464,6 +494,8 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
         allowStalePatterns: normalizeLines(patch.allowStalePatterns ?? allowStalePatterns),
         staleIdleMinutes: patch.staleIdleMinutes ?? effectiveIdleMinutes,
         showWorkspaceMemoryBadge: patch.showWorkspaceMemoryBadge ?? showWorkspaceMemoryBadge,
+        workspaceBadgeMinMemoryMb: patch.workspaceBadgeMinMemoryMb ?? effectiveMinMemMb,
+        workspaceBadgeMinCpuPercent: patch.workspaceBadgeMinCpuPercent ?? effectiveMinCpuPct,
         enableAgentTool: patch.enableAgentTool ?? enableAgentTool,
       },
       revision,
@@ -554,7 +586,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
             onPress={() => openModalEditor("ignorePatterns")}
           />
           <SettingsSwitchRow
-            label="Show memory on workspace rows"
+            label="Show usage on workspace rows"
             hint={
               <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
@@ -580,6 +612,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
                 </View>
               </View>
             }
+            tooltip="Row visibility updates every 3 minutes to keep sidebar height stable."
             value={showWorkspaceMemoryBadge}
             disabled={settings.saving}
             colors={colors}
@@ -588,10 +621,36 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
               void savePatch({ showWorkspaceMemoryBadge: next });
             }}
           />
+          {showWorkspaceMemoryBadge ? (
+            <>
+              <SettingsSelect
+                label="Memory threshold"
+                value={badgeMinMemoryMb}
+                options={BADGE_MEMORY_OPTIONS}
+                disabled={settings.saving}
+                onValueChange={(next) => {
+                  setBadgeMinMemoryMb(next);
+                  const n = Number(next);
+                  void savePatch({ workspaceBadgeMinMemoryMb: Number.isFinite(n) ? n : 50 });
+                }}
+              />
+              <SettingsSelect
+                label="CPU threshold"
+                value={badgeMinCpuPercent}
+                options={BADGE_CPU_OPTIONS}
+                disabled={settings.saving}
+                onValueChange={(next) => {
+                  setBadgeMinCpuPercent(next);
+                  const n = Number(next);
+                  void savePatch({ workspaceBadgeMinCpuPercent: Number.isFinite(n) ? n : 10 });
+                }}
+              />
+            </>
+          ) : null}
           <SettingsSwitchRow
             label="Expose process tool to agents"
             hint="Adds hogwatcher_processes to interactive agents"
-            tooltip="Read-only tool for checking CPU, memory, and residual processes. Scoped to the current workspace by default."
+            tooltip="Read-only lookup for CPU, memory, and residual processes (workspace-scoped by default)."
             tooltipPlacement="above"
             value={enableAgentTool}
             disabled={settings.saving}
@@ -787,7 +846,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
         <Modal.Content scrollable>
           <View style={{ gap: 14 }}>
             <Text style={{ color: colors.foreground, fontSize: 13 }}>
-              Restores all Hogwatcher settings and custom pattern lists to their defaults.
+              Restores Hogwatcher settings and custom pattern lists to defaults.
             </Text>
             <View
               style={{
@@ -836,7 +895,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
                     <Text
                       style={{ color: colors.statusDanger, fontSize: 12, fontWeight: "600" }}
                     >
-                      Reset
+                      Reset settings
                     </Text>
                   </View>
                 )}
