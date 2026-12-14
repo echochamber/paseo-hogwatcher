@@ -7,8 +7,8 @@ import { type ProcessSnapshot, processSnapshotRpc } from "../../shared/process-m
 export { formatCpu, formatMemory } from "../../shared/format";
 
 const QUERY_KEY = ["hogwatcher-process-monitor-snapshot"] as const;
-const WORKSPACE_MEMORY_BADGE_MIN_KB = 10 * 1024;
-const WORKSPACE_CPU_BADGE_MIN_PERCENT = 1;
+const WORKSPACE_BADGE_VISIBILITY_INTERVAL_MS = 3 * 60 * 1000;
+const WORKSPACE_BADGE_LATCH_MAX = 500;
 
 export interface FooterSnapshotSummary {
   trailingText: string;
@@ -18,10 +18,51 @@ export interface FooterSnapshotSummary {
 export type WorkspaceBadgeSummary =
   | { kind: "none" }
   | { kind: "lingering"; count: number }
-  | { kind: "usage"; memoryLabel: string | null; cpuLabel: string };
+  | { kind: "usage"; memoryLabel: string | null; cpuLabel: string | null };
 
 const NONE_BADGE: WorkspaceBadgeSummary = { kind: "none" };
 const EMPTY_FOOTER: FooterSnapshotSummary = { trailingText: "", hasLingering: false };
+
+interface BadgeVisibilityLatch {
+  settingsKey: string;
+  checkedAtMs: number;
+  showMemory: boolean;
+  showCpu: boolean;
+}
+
+const badgeVisibilityByWorkspace = new Map<string, BadgeVisibilityLatch>();
+
+function evaluateLatchedVisibility(params: {
+  workspaceId: string;
+  settingsKey: string;
+  wantsMemory: boolean;
+  wantsCpu: boolean;
+  nowMs: number;
+}): { showMemory: boolean; showCpu: boolean } {
+  const { workspaceId, settingsKey, wantsMemory, wantsCpu, nowMs } = params;
+  const prev = badgeVisibilityByWorkspace.get(workspaceId);
+  if (
+    prev &&
+    prev.settingsKey === settingsKey &&
+    nowMs - prev.checkedAtMs < WORKSPACE_BADGE_VISIBILITY_INTERVAL_MS
+  ) {
+    return { showMemory: prev.showMemory, showCpu: prev.showCpu };
+  }
+
+  if (badgeVisibilityByWorkspace.has(workspaceId)) {
+    badgeVisibilityByWorkspace.delete(workspaceId);
+  } else if (badgeVisibilityByWorkspace.size >= WORKSPACE_BADGE_LATCH_MAX) {
+    const oldest = badgeVisibilityByWorkspace.keys().next().value;
+    if (oldest !== undefined) badgeVisibilityByWorkspace.delete(oldest);
+  }
+  badgeVisibilityByWorkspace.set(workspaceId, {
+    settingsKey,
+    checkedAtMs: nowMs,
+    showMemory: wantsMemory,
+    showCpu: wantsCpu,
+  });
+  return { showMemory: wantsMemory, showCpu: wantsCpu };
+}
 
 function selectFooterSummary(data: ProcessSnapshot): FooterSnapshotSummary {
   if (!data.capabilities.supported) return EMPTY_FOOTER;
@@ -57,8 +98,13 @@ export function useFooterSnapshotSummary(): FooterSnapshotSummary {
 
 export function useWorkspaceBadgeSummary(
   workspaceId: string,
-  showMemory: boolean,
+  options: {
+    showUsage: boolean;
+    minMemoryMb: number;
+    minCpuPercent: number;
+  },
 ): WorkspaceBadgeSummary {
+  const { showUsage, minMemoryMb, minCpuPercent } = options;
   const fetchSnapshot = useRpc(processSnapshotRpc);
   const select = useCallback(
     (data: ProcessSnapshot): WorkspaceBadgeSummary => {
@@ -72,19 +118,30 @@ export function useWorkspaceBadgeSummary(
       if (lingering > 0) {
         return { kind: "lingering", count: lingering };
       }
-      if (!showMemory) return NONE_BADGE;
+      if (!showUsage) return NONE_BADGE;
+
       const ws = data.activeWorkspaces.find((w) => w.workspaceId === workspaceId);
-      if (!ws) return NONE_BADGE;
-      const showMem = ws.rssKb >= WORKSPACE_MEMORY_BADGE_MIN_KB;
-      const showCpuOnly = !showMem && ws.cpuPercent >= WORKSPACE_CPU_BADGE_MIN_PERCENT;
-      if (!showMem && !showCpuOnly) return NONE_BADGE;
+      const rssMb = ws ? ws.rssKb / 1024 : 0;
+      const cpuPercent = ws ? ws.cpuPercent : 0;
+      const wantsMemory = Boolean(ws) && minMemoryMb >= 0 && rssMb >= minMemoryMb;
+      const wantsCpu = Boolean(ws) && minCpuPercent >= 0 && cpuPercent >= minCpuPercent;
+      const settingsKey = `${minMemoryMb}:${minCpuPercent}`;
+      const { showMemory, showCpu } = evaluateLatchedVisibility({
+        workspaceId,
+        settingsKey,
+        wantsMemory,
+        wantsCpu,
+        nowMs: Date.now(),
+      });
+
+      if (!ws || (!showMemory && !showCpu)) return NONE_BADGE;
       return {
         kind: "usage",
-        memoryLabel: showMem ? formatMemory(ws.rssKb) : null,
-        cpuLabel: formatCpu(ws.cpuPercent),
+        memoryLabel: showMemory ? formatMemory(ws.rssKb) : null,
+        cpuLabel: showCpu ? formatCpu(ws.cpuPercent) : null,
       };
     },
-    [workspaceId, showMemory],
+    [workspaceId, showUsage, minMemoryMb, minCpuPercent],
   );
 
   const { data } = useQuery({

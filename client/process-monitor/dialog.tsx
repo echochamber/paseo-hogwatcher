@@ -1580,9 +1580,17 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
   workspaceId,
 }: PluginWorkspaceRowBadgeItemProps) {
   const settings = useSettings(hogwatcherSettings);
-  const showMemory =
+  const showUsage =
     settings.status === "ready" ? settings.values.showWorkspaceMemoryBadge : true;
-  const badge = useWorkspaceBadgeSummary(workspaceId, showMemory);
+  const minMemoryMb =
+    settings.status === "ready" ? settings.values.workspaceBadgeMinMemoryMb : 50;
+  const minCpuPercent =
+    settings.status === "ready" ? settings.values.workspaceBadgeMinCpuPercent : 10;
+  const badge = useWorkspaceBadgeSummary(workspaceId, {
+    showUsage,
+    minMemoryMb,
+    minCpuPercent,
+  });
 
   if (badge.kind === "none") return null;
 
@@ -1612,14 +1620,14 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
     );
   }
 
-  const summaryText = badge.memoryLabel
-    ? `${badge.memoryLabel} memory, ${badge.cpuLabel} CPU`
-    : `${badge.cpuLabel} CPU`;
+  const summaryParts: string[] = [];
+  if (badge.memoryLabel) summaryParts.push(`${badge.memoryLabel} memory`);
+  if (badge.cpuLabel) summaryParts.push(`${badge.cpuLabel} CPU`);
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Inspect ${summaryText} in workspace`}
+      accessibilityLabel={`Inspect ${summaryParts.join(", ")} in workspace`}
       onPress={(e) => {
         e?.stopPropagation?.();
         requestProcessMonitorModal({
@@ -1633,14 +1641,16 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 8,
+            gap: 5,
             opacity: pressed ? 0.68 : 1,
           }}
         >
           {badge.memoryLabel ? (
             <WorkspaceRowBadge icon="MemoryStick" label={badge.memoryLabel} tone="muted" />
           ) : null}
-          <WorkspaceRowBadge icon="Cpu" label={badge.cpuLabel} tone="muted" />
+          {badge.cpuLabel ? (
+            <WorkspaceRowBadge icon="Cpu" label={badge.cpuLabel} tone="muted" />
+          ) : null}
         </View>
       )}
     </Pressable>
