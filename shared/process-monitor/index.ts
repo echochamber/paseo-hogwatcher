@@ -47,6 +47,7 @@ export const processItemSchema = z.object({
   listeningPorts: z.array(z.string()),
   lastOutputAgoSeconds: z.number().int().nonnegative().nullable(),
   command: z.string(),
+  fullCommand: z.string().optional(),
   attribution: attributionSourceSchema,
   detached: z.boolean(),
   stale: z.boolean(),

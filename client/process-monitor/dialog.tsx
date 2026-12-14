@@ -34,6 +34,7 @@ import {
   isSameScope,
 } from "../../shared/process-monitor/scope";
 import { MONO_FONT } from "../ui/mono";
+import { attachNativeHoverTitle } from "../web";
 import {
   MetricColumns,
   QuietButton,
@@ -373,6 +374,7 @@ function SessionProcessesBody({
         }}
       >
         <Pressable
+          ref={(node) => attachNativeHoverTitle(node, proc.fullCommand || proc.command)}
           accessibilityRole="button"
           accessibilityLabel={`View details for ${proc.command}`}
           onPress={() => setDetailTarget({ proc, ...context })}
