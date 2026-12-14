@@ -1,7 +1,12 @@
-import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { Icon, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { formatCpu, formatMemory, formatOutputAge } from "../../shared/format";
+import {
+  buildInspectProcessCommand,
+  formatCpu,
+  formatMemory,
+  formatOutputAge,
+} from "../../shared/format";
 import type {
   AgentProcessGroup,
   InvestigatorOption,
@@ -44,6 +49,74 @@ export interface InvestigateConfirmTarget {
   targetLabel: string;
 }
 
+function HoverIconButton({
+  icon,
+  tooltip,
+  colors,
+  onPress,
+}: {
+  icon: string;
+  tooltip: string;
+  colors: ThemeColors;
+  onPress: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+
+  return (
+    <View style={{ position: "relative", zIndex: hovered ? 40 : 1 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={tooltip}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        onPress={onPress}
+      >
+        {({ pressed }) => (
+          <View
+            style={{
+              width: 28,
+              height: 28,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: pressed ? 0.72 : 1,
+            }}
+          >
+            <Icon name={icon} size={13} color={colors.foregroundMuted} />
+          </View>
+        )}
+      </Pressable>
+
+      {hovered ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            bottom: "100%",
+            left: 0,
+            marginBottom: 6,
+            minWidth: Math.ceil(tooltip.length * 6.5) + 18,
+            paddingHorizontal: 8,
+            paddingVertical: 5,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            zIndex: 50,
+          }}
+        >
+          <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11 }}>
+            {tooltip}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 export function ProcessDetailsModal({
   target,
   capabilities,
@@ -64,6 +137,9 @@ export function ProcessDetailsModal({
   onStop: (target: ProcessDetailTarget) => void;
 }) {
   const [commandExpanded, setCommandExpanded] = useState(false);
+  const [copiedKind, setCopiedKind] = useState<"command" | "inspect" | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toast = useToast();
   const stopVerb = capabilities?.gracefulStop === false ? "End" : "Stop";
   const isZombie = target?.proc.stateFlag === "zombie";
   const fullCommand = target?.proc.fullCommand || target?.proc.command || "";
@@ -71,7 +147,38 @@ export function ProcessDetailsModal({
 
   useEffect(() => {
     setCommandExpanded(false);
+    setCopiedKind(null);
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
   }, [target?.proc.pid, target?.proc.startedAtMs]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  async function handleCopy(kind: "command" | "inspect", text: string, label: string) {
+    try {
+      await copyText(text);
+      setCopiedKind(kind);
+      toast.show(`Copied ${label}`, { variant: "success" });
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedKind((prev) => (prev === kind ? null : prev));
+      }, 1500);
+    } catch {
+      toast.error(`Could not copy ${label}.`);
+    }
+  }
 
   return (
     <Modal
@@ -234,34 +341,57 @@ export function ProcessDetailsModal({
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "flex-end",
+                justifyContent: "space-between",
                 gap: 8,
                 paddingTop: 4,
               }}
             >
-              <QuietButton
-                label="Investigate"
-                disabled={investigating}
-                colors={colors}
-                onPress={() =>
-                  onInvestigate({
-                    key: `pid:${target.proc.pid}`,
-                    targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
-                    workspaceId: target.workspaceId,
-                    sessionTitle: target.sessionTitle,
-                    targetLabel: target.proc.command,
-                  })
-                }
-              />
-              {!isZombie ? (
-                <QuietButton
-                  label={stopVerb}
-                  tone={target.isLingering ? "danger" : "default"}
-                  disabled={stopping}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <HoverIconButton
+                  icon={copiedKind === "command" ? "Check" : "Copy"}
+                  tooltip="Copy process command"
                   colors={colors}
-                  onPress={() => onStop(target)}
+                  onPress={() => void handleCopy("command", fullCommand, "process command")}
                 />
-              ) : null}
+                <HoverIconButton
+                  icon={copiedKind === "inspect" ? "Check" : "Terminal"}
+                  tooltip="Copy terminal inspect command"
+                  colors={colors}
+                  onPress={() =>
+                    void handleCopy(
+                      "inspect",
+                      buildInspectProcessCommand(target.proc.pid, capabilities?.platform),
+                      "terminal command",
+                    )
+                  }
+                />
+              </View>
+
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <QuietButton
+                  label="Investigate"
+                  disabled={investigating}
+                  colors={colors}
+                  onPress={() =>
+                    onInvestigate({
+                      key: `pid:${target.proc.pid}`,
+                      targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
+                      workspaceId: target.workspaceId,
+                      sessionTitle: target.sessionTitle,
+                      targetLabel: target.proc.command,
+                    })
+                  }
+                />
+                {!isZombie ? (
+                  <QuietButton
+                    label={stopVerb}
+                    tone={target.isLingering ? "danger" : "default"}
+                    disabled={stopping}
+                    colors={colors}
+                    onPress={() => onStop(target)}
+                  />
+                ) : null}
+              </View>
             </View>
           </View>
         ) : null}
