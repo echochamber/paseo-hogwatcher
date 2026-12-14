@@ -41,8 +41,16 @@ paseo plugin ls hogwatcher
 - `dev` (default branch): unstable integration branch, squash-only PRs.
 - `main`: stable release branch, merge-commit-only PRs from `dev` (or `release/*`).
 - **CI** (`.github/workflows/ci.yml`): runs typecheck, unit tests, React Native boundary checks, `OVERVIEW.md` validation, and `npm pack` checks on PRs and pushes.
-- **Prepare Release** (`.github/workflows/prepare-release.yml`): manual `workflow_dispatch` helper to open a version-bump PR into `dev` or open the `dev -> main` release PR.
+- **Prepare Release** (`.github/workflows/prepare-release.yml`): manual `workflow_dispatch` helper (or run `scripts/release.sh`) to open a version-bump PR into `dev` or open the `dev -> main` release PR.
 - **Release** (`.github/workflows/release.yml`): runs on push to `main`. Creates the `v<version>` tag, GitHub Release, and tarball when `package.json`'s version is untagged (plus optional npm publish when `NPM_TOKEN` is set).
+
+Release helper commands:
+
+```bash
+scripts/release.sh --status          # check dev vs main, tag state, and CI
+scripts/release.sh --bump patch      # open a version bump PR into dev
+scripts/release.sh --watch           # open dev -> main release PR and watch it
+```
 
 Install the latest stable release directly from Git:
 
