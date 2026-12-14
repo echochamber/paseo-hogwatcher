@@ -16,3 +16,11 @@ export function attachNativeHoverTitle(node: unknown, title: string | undefined)
     el.removeAttribute("title");
   }
 }
+
+/** True when the user currently has a non-empty text selection on web/desktop. */
+export function hasTextSelectionWeb(): boolean {
+  if (Platform.OS !== "web") return false;
+  const g = globalThis as { getSelection?: () => { toString?: () => string } | null };
+  const selected = g.getSelection?.()?.toString?.() ?? "";
+  return selected.length > 0;
+}

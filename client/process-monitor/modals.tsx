@@ -10,7 +10,7 @@ import type {
   ProcessRef,
 } from "../../shared/process-monitor";
 import { MONO_FONT } from "../ui/mono";
-import { attachNativeHoverTitle } from "../web";
+import { attachNativeHoverTitle, hasTextSelectionWeb } from "../web";
 import {
   type BreadcrumbItem,
   DetailRow,
@@ -119,45 +119,57 @@ export function ProcessDetailsModal({
                 attachNativeHoverTitle(node, !commandExpanded && canExpandCommand ? fullCommand : undefined)
               }
               style={{
-                padding: 10,
                 borderRadius: 8,
                 borderWidth: 1,
                 borderColor: colors.border,
                 backgroundColor: colors.surface1,
-                gap: 6,
               }}
             >
-              {canExpandCommand && !commandExpanded ? (
+              {canExpandCommand ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="Expand full command"
-                  onPress={() => setCommandExpanded(true)}
-                  style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                  accessibilityLabel={commandExpanded ? "Collapse full command" : "Expand full command"}
+                  onPress={() => {
+                    if (commandExpanded && hasTextSelectionWeb()) return;
+                    setCommandExpanded((prev) => !prev);
+                  }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: commandExpanded ? "flex-start" : "center",
+                    gap: 8,
+                    padding: 10,
+                  }}
                 >
                   {({ pressed }) => (
                     <>
                       <Text
-                        numberOfLines={2}
+                        selectable={commandExpanded}
+                        numberOfLines={commandExpanded ? undefined : 2}
                         style={{
                           flex: 1,
                           color: colors.foreground,
                           fontSize: 12,
                           fontFamily: MONO_FONT,
-                          opacity: pressed ? 0.72 : 1,
+                          opacity: pressed ? 0.78 : 1,
                         }}
                       >
-                        {target.proc.command}
+                        {commandExpanded ? fullCommand : target.proc.command}
                       </Text>
-                      <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
+                      <View style={{ padding: 2, margin: -2 }}>
+                        <Icon
+                          name={commandExpanded ? "ChevronUp" : "ChevronDown"}
+                          size={14}
+                          color={colors.foregroundMuted}
+                        />
+                      </View>
                     </>
                   )}
                 </Pressable>
               ) : (
-                <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                <View style={{ padding: 10 }}>
                   <Text
                     selectable
                     style={{
-                      flex: 1,
                       color: colors.foreground,
                       fontSize: 12,
                       fontFamily: MONO_FONT,
@@ -165,20 +177,6 @@ export function ProcessDetailsModal({
                   >
                     {fullCommand}
                   </Text>
-                  {canExpandCommand ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Collapse full command"
-                      onPress={() => setCommandExpanded(false)}
-                      style={{ paddingTop: 1 }}
-                    >
-                      {({ pressed }) => (
-                        <View style={{ opacity: pressed ? 0.65 : 1 }}>
-                          <Icon name="ChevronUp" size={14} color={colors.foregroundMuted} />
-                        </View>
-                      )}
-                    </Pressable>
-                  ) : null}
                 </View>
               )}
             </View>
