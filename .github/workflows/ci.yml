@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Enforce dev -> main promotion path
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" != "dev" && "$HEAD_REF" != release/* ]]; then
+            echo "::error::Pull requests targeting main must come from dev (or release/*); got '$HEAD_REF'. Retarget this PR to dev."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Paseo plugin contract checks
+        run: |
+          set -euo pipefail
+          # 1. Cross-platform React Native client boundary check (no DOM globals or HTML attrs).
+          if grep -rnE '(document\.|window\.|localStorage|navigator\.|className=|onClick=)' client/; then
+            echo "::error::Client code must remain React Native cross-platform (found DOM/HTML reference outside client/web.ts)."
+            exit 1
+          fi
+
+          # 2. Paseo registry overview validator rules (forbidden install commands).
+          if grep -inE '(paseo plugin add|npm install|npm i\b)' OVERVIEW.md; then
+            echo "::error::OVERVIEW.md must not include installation commands (rejected by Paseo plugin registry)."
+            exit 1
+          fi
+
+          # 3. Verify published tarball contents and ensure test files are excluded.
+          node - <<'NODE'
+          const { execFileSync } = require("node:child_process");
+          const raw = execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], {
+            encoding: "utf8",
+          });
+          const [pkg] = JSON.parse(raw);
+          const paths = new Set(pkg.files.map((f) => f.path));
+          const required = [
+            "paseo-plugin.json",
+            "OVERVIEW.md",
+            "index.client.tsx",
+            "index.server.ts",
+            "assets/screenshot-en.png",
+          ];
+          for (const file of required) {
+            if (!paths.has(file)) {
+              console.error(`Missing required file in tarball: ${file}`);
+              process.exit(1);
+            }
+          }
+          const leakedTests = [...paths].filter((p) => p.endsWith(".test.ts") || p.endsWith(".test.tsx"));
+          if (leakedTests.length > 0) {
+            console.error(`Test files leaked into tarball: ${leakedTests.join(", ")}`);
+            process.exit(1);
+          }
+          console.log(`Tarball OK: ${pkg.files.length} files, ${Math.round(pkg.size / 1024)} KB compressed.`);
+          NODE
+
+      - name: Report release readiness on main PRs
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          {
+            echo "### Release readiness"
+            echo "- \`package.json\` version: \`$version\` (\`$tag\`)"
+            if git ls-remote --tags origin "refs/tags/$tag" | grep -q .; then
+              echo "- Tag \`$tag\` already exists: merging into \`main\` will sync \`main\` without cutting a new release. Bump \`package.json\` on \`dev\` first to cut a new release."
+            else
+              echo "- Tag \`$tag\` does not exist yet: merging into \`main\` will automatically tag \`$tag\` and create a GitHub Release."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

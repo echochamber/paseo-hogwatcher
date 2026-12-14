@@ -1,5 +1,5 @@
 import { formatCompactDuration } from "../../shared/format";
-import { normalizeExecutableName } from "../platform/paths";
+import { normalizeExecutableName, tokenizeCommandLine } from "../platform/paths";
 import type { ObservedProcess } from "../platform/types";
 import { sameProcessIdentity } from "./attribution";
 
@@ -13,6 +13,62 @@ const PROVIDER_CLI_BASENAMES = new Set([
   "copilot",
   "pi",
 ]);
+
+const INTERACTIVE_SHELL_BASENAMES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "csh",
+  "tcsh",
+  "ksh",
+  "dash",
+  "nu",
+  "pwsh",
+  "powershell",
+  "cmd",
+]);
+
+const INTERACTIVE_SHELL_FLAGS = new Set([
+  "-i",
+  "-l",
+  "-il",
+  "-li",
+  "--login",
+  "--interactive",
+  "-nologo",
+  "-noexit",
+]);
+
+const MANAGED_TOOL_SERVER_RE =
+  /(?:\bmcp\b|@modelcontextprotocol\/|\.claude\/plugins\/|\b(?:language-server|lsp-server|tsserver|typescript-language-server|pyright-langserver|basedpyright-langserver|rust-analyzer|gopls|clangd|lua-language-server|svelte-language-server|vtsls)\b|\besbuild\b[^\n]*--service\b)/i;
+
+/**
+ * True for interactive prompt shells (`-zsh`, `/bin/zsh`, `bash -l`) that legitimately
+ * sit at 0% CPU awaiting input, but false for script/command shells (`bash -c ...`, `zsh foo.sh`).
+ */
+export function isInteractiveShell(executable: string, commandLine: string): boolean {
+  const cleanExec = executable.trim().replace(/^-+/, "");
+  const base = normalizeExecutableName(cleanExec);
+  if (!INTERACTIVE_SHELL_BASENAMES.has(base)) return false;
+
+  const tokens = tokenizeCommandLine(commandLine);
+  if (tokens.length <= 1) return true;
+  for (let i = 1; i < tokens.length; i += 1) {
+    if (!INTERACTIVE_SHELL_FLAGS.has(tokens[i]!.toLowerCase())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True for long-lived stdio MCP/LSP/service processes owned by an active agent or workspace.
+ * Only exempted while attached to a live session (not lingering or orphaned).
+ */
+export function isManagedToolServer(commandLine: string): boolean {
+  return MANAGED_TOOL_SERVER_RE.test(commandLine);
+}
 
 interface PidActivityState {
   startedAtMs: number;
@@ -129,6 +185,14 @@ export class ProcessActivityTracker {
 
     // Active TCP listeners (dev servers, local proxies) are expected to sit quiet between requests.
     if (listeningPorts.length > 0) {
+      return { cpuPercent, stale: false, staleLabel: null };
+    }
+
+    // Interactive prompt shells and live attached MCP/LSP servers naturally sit at 0% CPU between calls.
+    if (isInteractiveShell(proc.executable, proc.commandLine)) {
+      return { cpuPercent, stale: false, staleLabel: null };
+    }
+    if (!proc.orphaned && isManagedToolServer(proc.commandLine)) {
       return { cpuPercent, stale: false, staleLabel: null };
     }
 

@@ -48,8 +48,10 @@ const IGNORED_SYSTEM_BASENAMES = new Set([
 export function isIgnoredSystemCommand(executable: string, commandLine: string): boolean {
   const base = normalizeExecutableName(executable);
   if (IGNORED_SYSTEM_BASENAMES.has(base)) return true;
-  if (base.startsWith("paseo helper")) return true;
+  if (base.startsWith("paseo helper") || base.startsWith("gitstatusd")) return true;
   const lowerCmd = commandLine.toLowerCase();
+  if (lowerCmd.includes("paseo helper")) return true;
+  if (lowerCmd.includes(".app/contents/frameworks/") && lowerCmd.includes("helper")) return true;
   if (
     lowerCmd.includes("paseo") &&
     (lowerCmd.includes("terminal-worker") ||

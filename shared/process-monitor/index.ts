@@ -47,6 +47,7 @@ export const processItemSchema = z.object({
   listeningPorts: z.array(z.string()),
   lastOutputAgoSeconds: z.number().int().nonnegative().nullable(),
   command: z.string(),
+  fullCommand: z.string().optional(),
   attribution: attributionSourceSchema,
   detached: z.boolean(),
   stale: z.boolean(),
@@ -113,6 +114,8 @@ export const hogwatcherSettings = defineSettings({
     allowStalePatterns: z.string().default(DEFAULT_EXEMPT_PATTERNS),
     staleIdleMinutes: z.number().int().min(0).max(1440).default(60),
     showWorkspaceMemoryBadge: z.boolean().default(true),
+    workspaceBadgeMinMemoryMb: z.number().int().min(-1).max(16384).default(50),
+    workspaceBadgeMinCpuPercent: z.number().min(-1).max(1000).default(10),
     enableAgentTool: z.boolean().default(false),
   }),
 });

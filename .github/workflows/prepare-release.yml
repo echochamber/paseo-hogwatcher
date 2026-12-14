@@ -1,0 +1,181 @@
+name: Prepare Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Semver bump on dev before opening the release PR (choose 'none' if already bumped)
+        type: choice
+        required: true
+        default: patch
+        options:
+          - none
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify dev is ahead of main and CI is green
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch origin main dev --tags
+          dev_sha=$(git rev-parse origin/dev)
+          main_sha=$(git rev-parse origin/main)
+          ahead=$(git rev-list --count "origin/main..origin/dev")
+          behind=$(git rev-list --count "origin/dev..origin/main")
+
+          if [ "$behind" -ne 0 ]; then
+            echo "::error::dev ($dev_sha) is behind main ($main_sha) by $behind commit(s). Merge main into dev first."
+            exit 1
+          fi
+          if [ "$ahead" -eq 0 ] && [ "${{ inputs.bump }}" = "none" ]; then
+            echo "::error::dev is already even with main; nothing to release."
+            exit 1
+          fi
+
+          latest_ci=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch dev --limit 1 \
+            --json headSha,status,conclusion,url -q '.[0] // empty')
+          if [ -n "$latest_ci" ]; then
+            ci_sha=$(jq -r .headSha <<<"$latest_ci")
+            ci_status=$(jq -r .status <<<"$latest_ci")
+            ci_conclusion=$(jq -r .conclusion <<<"$latest_ci")
+            ci_url=$(jq -r .url <<<"$latest_ci")
+            if [ "$ci_sha" = "$dev_sha" ] && { [ "$ci_status" != "completed" ] || [ "$ci_conclusion" != "success" ]; }; then
+              echo "::error::Latest CI run on dev HEAD ($dev_sha) is $ci_status/$ci_conclusion ($ci_url)."
+              exit 1
+            fi
+          fi
+
+          current_version=$(node -p "require('./package.json').version")
+          {
+            echo "dev_sha=$dev_sha"
+            echo "main_sha=$main_sha"
+            echo "ahead=$ahead"
+            echo "current_version=$current_version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Bump version via PR into dev
+        if: inputs.bump != 'none'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUMP: ${{ inputs.bump }}
+          CURRENT_VERSION: ${{ steps.check.outputs.current_version }}
+        run: |
+          set -euo pipefail
+          next_version=$(node -e '
+            const [maj, min, pat] = process.env.CURRENT_VERSION.split(".").map(Number);
+            const bump = process.env.BUMP;
+            if (bump === "major") console.log(`${maj + 1}.0.0`);
+            else if (bump === "minor") console.log(`${maj}.${min + 1}.0`);
+            else console.log(`${maj}.${min}.${pat + 1}`);
+          ')
+          branch="release/bump-v$next_version"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch" origin/dev
+
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = process.argv[1];
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          ' "$next_version"
+
+          git add package.json
+          git commit -m "Bump version to v$next_version"
+          git push --force-with-lease "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
+
+          existing=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --base dev --state open --json url -q '.[0].url // empty')
+          if [ -n "$existing" ]; then
+            pr_url="$existing"
+          else
+            body=$(cat <<EOF
+          Bumps \`package.json\` version from \`$CURRENT_VERSION\` to \`$next_version\`.
+
+          After merging this PR into \`dev\`, run **Prepare Release** with \`bump: none\` (or open a PR from \`dev\` to \`main\`) to cut \`v$next_version\`.
+          EOF
+          )
+            pr_url=$(gh pr create -R "$GITHUB_REPOSITORY" \
+              --base dev \
+              --head "$branch" \
+              --title "Bump version to v$next_version" \
+              --body "$body")
+          fi
+
+          {
+            echo "### Version bump PR ready"
+            echo "- Next version: \`v$next_version\`"
+            echo "- PR into \`dev\`: $pr_url"
+            echo "- Next step: merge the bump PR into \`dev\`, then run **Prepare Release** with \`bump: none\` to open \`dev -> main\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update dev -> main release PR
+        if: inputs.bump == 'none'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_VERSION: ${{ steps.check.outputs.current_version }}
+        run: |
+          set -euo pipefail
+          tag="v$CURRENT_VERSION"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists. Re-run Prepare Release with bump set to patch, minor, or major first."
+            exit 1
+          fi
+
+          commits=$(git log --no-merges --pretty=format:"- %s (%h)" origin/main..origin/dev)
+          if [ -z "$commits" ]; then
+            commits="- (no non-merge commits)"
+          fi
+          body=$(cat <<EOF
+          Promotes \`dev\` to \`main\` to cut \`$tag\`.
+
+          ### Included changes
+          $commits
+
+          Merging this PR into \`main\` automatically runs **Release** to tag \`$tag\`, publish the GitHub Release, and attach the plugin tarball.
+          EOF
+          )
+
+          existing=$(gh pr list -R "$GITHUB_REPOSITORY" --head dev --base main --state open --json number,url -q '.[0] // empty')
+          if [ -n "$existing" ]; then
+            pr_num=$(jq -r .number <<<"$existing")
+            pr_url=$(jq -r .url <<<"$existing")
+            gh pr edit "$pr_num" -R "$GITHUB_REPOSITORY" --title "Release $tag" --body "$body"
+          else
+            pr_url=$(gh pr create -R "$GITHUB_REPOSITORY" \
+              --base main \
+              --head dev \
+              --title "Release $tag" \
+              --body "$body")
+          fi
+
+          {
+            echo "### Release PR ready"
+            echo "- Target tag: \`$tag\`"
+            echo "- Release PR (\`dev -> main\`): $pr_url"
+            echo "- Merge using a merge commit or rebase (squash is disabled on \`main\`)."
+          } >> "$GITHUB_STEP_SUMMARY"

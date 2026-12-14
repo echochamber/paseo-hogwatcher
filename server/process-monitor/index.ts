@@ -29,6 +29,8 @@ export function registerProcessMonitor(server: PluginServerContext) {
       allowStalePatterns: DEFAULT_EXEMPT_PATTERNS,
       staleIdleMinutes: 60,
       showWorkspaceMemoryBadge: true,
+      workspaceBadgeMinMemoryMb: 50,
+      workspaceBadgeMinCpuPercent: 10,
       enableAgentTool: false,
     };
   }
@@ -53,6 +55,11 @@ export function registerProcessMonitor(server: PluginServerContext) {
   });
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
+    const maybeAgentId =
+      "agentId" in request && typeof request.agentId === "string" ? request.agentId : null;
+    if (maybeAgentId) {
+      snapshots.markAgentActive(maybeAgentId);
+    }
     if (request.purpose === "history" || request.background) return;
     const current = await readCurrentSettings();
     if (!current.enableAgentTool) return;

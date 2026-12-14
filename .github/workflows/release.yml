@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify and report what would be released without creating a tag or release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Cut release on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine release version
+        id: meta
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          pkg_name=$(node -p "require('./package.json').name")
+          tag="v$version"
+          already_tagged=false
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            already_tagged=true
+          fi
+          {
+            echo "version=$version"
+            echo "pkg_name=$pkg_name"
+            echo "tag=$tag"
+            echo "already_tagged=$already_tagged"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Skip if version is already tagged
+        if: steps.meta.outputs.already_tagged == 'true'
+        run: |
+          {
+            echo "### Release skipped"
+            echo "- Tag \`${{ steps.meta.outputs.tag }}\` already exists."
+            echo "- Bump \`package.json\` on \`dev\` (or run **Prepare Release**) to cut a new release."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: pnpm/action-setup@v4
+        if: steps.meta.outputs.already_tagged == 'false'
+        with:
+          version: 9.15.9
+
+      - uses: actions/setup-node@v4
+        if: steps.meta.outputs.already_tagged == 'false'
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify release build and pack tarball
+        if: steps.meta.outputs.already_tagged == 'false'
+        id: pack
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          tarball=$(npm pack --ignore-scripts | tail -n 1)
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+
+      - name: Dry-run summary
+        if: steps.meta.outputs.already_tagged == 'false' && github.event_name == 'workflow_dispatch' && inputs.dry_run == true
+        run: |
+          {
+            echo "### Release dry run"
+            echo "- Would tag \`${{ steps.meta.outputs.tag }}\` at \`${{ steps.meta.outputs.sha }}\`"
+            echo "- Tarball built: \`${{ steps.pack.outputs.tarball }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create GitHub Release and tag
+        if: steps.meta.outputs.already_tagged == 'false' && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+        id: gh_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          release_url=$(gh release create "${{ steps.meta.outputs.tag }}" "${{ steps.pack.outputs.tarball }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "${{ steps.meta.outputs.sha }}" \
+            --title "${{ steps.meta.outputs.tag }}" \
+            --generate-notes)
+          echo "url=$release_url" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to npm (optional, when NPM_TOKEN is configured)
+        if: steps.meta.outputs.already_tagged == 'false' && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN is not configured; skipping npm publish."
+            exit 0
+          fi
+          npm publish --access public --provenance
+
+      - name: Write release summary
+        if: steps.meta.outputs.already_tagged == 'false' && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
+        run: |
+          {
+            echo "### Released \`${{ steps.meta.outputs.tag }}\`"
+            echo "- Commit: \`${{ steps.meta.outputs.sha }}\`"
+            echo "- GitHub Release: ${{ steps.gh_release.outputs.url }}"
+            echo "- Direct Git install: \`paseo plugin add git:${{ github.repository }} --ref ${{ steps.meta.outputs.tag }}\`"
+            echo "- Paseo registry update source: \`https://github.com/${{ github.repository }}\` at \`${{ steps.meta.outputs.tag }}\` (\`${{ steps.meta.outputs.sha }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"

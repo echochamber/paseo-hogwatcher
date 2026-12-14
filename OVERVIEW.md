@@ -1,33 +1,34 @@
-Hogwatcher attributes CPU and resident memory usage to individual Paseo agent sessions and workspaces, highlights residual processes left behind after sessions end, and lets you inspect or stop them from a modal or full screen.
+Hogwatcher tracks CPU and resident memory usage by Paseo session and workspace. It surfaces residual or idle background processes so you can inspect or stop them from a modal or full screen.
 
 ## How it works
 
-Hogwatcher uses a platform-specific inspector on the Paseo daemon host:
+Hogwatcher runs a platform-specific process inspector on the Paseo daemon host:
 
-- **macOS**: reads processes for the current user via `ps` and `lsof` (environment variables, working directory, listening TCP ports, redirected stdout/stderr log age, and POSIX states).
-- **Linux**: reads `/proc` directly (`/proc/<pid>/stat`, `cmdline`, `environ`, `cwd`, `fd`, and `/proc/net/tcp{,6}`) with no external binaries required.
-- **Windows**: uses a single long-lived PowerShell helper querying `Win32_Process` (process tree, command line, memory, and CPU deltas) with PID-reuse validation. Environment reading, working-directory attribution, ports, log age, and graceful signals are reported as unsupported via capability flags, and Stop buttons label themselves **End**.
+- **macOS**: reads processes for the current user with `ps` and `lsof`. Collects environment variables, working directory, listening TCP ports, log output age, and POSIX states.
+- **Linux**: reads `/proc` directly (`/proc/<pid>/stat`, `cmdline`, `environ`, `cwd`, `fd`, and `/proc/net/tcp{,6}`). Requires no external binaries.
+- **Windows**: runs a single long-lived PowerShell helper over `Win32_Process` with PID-reuse validation. Unsupported probes (environment, cwd, ports, log age, graceful signals) are reported via capability flags, and Stop buttons label themselves **End**.
 
-Attributed processes are grouped inside **Session Processes**:
+Attributed processes appear inside **Session Processes**:
 
-- **Residual Processes**: processes positively confirmed to belong to archived or closed sessions, pinned at the top with per-session **Stop** and a **Stop all** menu (**Residual** immediately, **Idle** with a confirmation modal listing targets). Sessions not recognized by this daemon are shown separately as **Unrecognized sessions** and excluded from bulk actions.
-- **Active workspaces**: grouped by project and workspace, nested by agent tab, workspace terminals, or other workspace processes, with **Open** to focus an agent tab. Click any expanded process row to open **Process Details** (full Paseo hierarchy, PID, parent PID, uptime, state, ports, last log output age, and attribution).
-- **Idle and stuck detection**: uses delta CPU across scans, two-sample uninterruptible I/O checks, job-control stop (`T`), zombie (`Z`), and redirected log file age while exempting active TCP listeners, direct agent roots, and configurable newline-separated command patterns (defaulting to common shared daemons such as `tmux`, `gpg-agent`, `ssh-agent`, `watchman`, and `adb`).
-- **Investigator agent**: clicking the inspect icon opens a confirmation modal with a model picker (defaulting to your plugin settings) before starting an agent prompted to inspect the process read-only and recommend keep vs. stop.
-- **Optional agent tool (`hogwatcher_processes`)**: off by default; enable under **Settings -> Plugins -> Hogwatcher** to expose a read-only workspace-scoped process lookup tool to interactive agents.
-- **Sidebar footer and clickable workspace badges**: live total memory and residual count in the sidebar footer, plus clickable per-workspace badges that open the modal and expand the matching workspace.
+- **Residual Processes**: processes verified to belong to archived or closed sessions. Pinned at the top with per-session **Stop** and a **Stop all** menu (**Residual** immediately, **Idle** with a target confirmation modal). Unrecognized sessions stay separate and excluded from bulk actions.
+- **Active workspaces**: grouped by project and workspace, then nested by agent tab, workspace terminals, or other workspace processes. Click any process row to open **Process Details** (hierarchy, PID, parent PID, uptime, state, ports, log output age, and attribution).
+- **Scoping**: filter by **All**, **Project**, **Workspace**, or **Session** from the scope bar or by clicking a project tab. Clicking a workspace row badge opens **Session Processes** pre-scoped to that workspace.
+- **Idle and stuck detection**: checks delta CPU across scans, two-sample hung I/O, job-control stop (`T`), zombies (`Z`), and redirected log age. Active TCP listeners, interactive prompt shells, live attached MCP/LSP servers, OS-managed services (`launchd` / systemd), direct agent roots, and configured exempt patterns are skipped.
+- **Investigator agent**: clicking the inspect icon opens a confirmation modal with a model picker. The spawned agent inspects the process read-only and recommends keep or stop.
+- **Optional agent tool (`hogwatcher_processes`)**: off by default. Enable under **Settings -> Plugins -> Hogwatcher** to give interactive agents read-only, workspace-scoped process lookup.
+- **Sidebar footer and workspace badges**: shows total memory and residual counts in the sidebar footer, plus clickable memory/CPU and lingering badges on workspace rows.
 
 ## Setup
 
 - Requires Paseo `0.20.2` or later.
 - Runs on macOS, Linux, and Windows daemon hosts (Windows requires `pwsh` or `powershell.exe` on `PATH`).
-- Default shortcut to open **Session Processes**: `Cmd+Option+Shift+P` on macOS (`Ctrl+Alt+Shift+P` on Linux and Windows). Rebind under **Settings -> Shortcuts -> Hogwatcher**.
-- Configure idle threshold, newline-separated exempt/hide patterns, agent tool opt-in, and default investigator model/mode/thinking under **Settings -> Plugins -> Hogwatcher**.
+- Default shortcut: `Cmd+Option+Shift+P` on macOS (`Ctrl+Alt+Shift+P` on Linux and Windows). Rebind under **Settings -> Shortcuts -> Hogwatcher**.
+- Configure idle threshold, exempt/hide pattern lists, workspace badge memory/CPU thresholds, agent tool opt-in, and default investigator settings under **Settings -> Plugins -> Hogwatcher**.
 
 ## Capabilities, data access, and limitations
 
-- Local process scanning runs on the Paseo daemon host and does not send data to external servers by itself.
-- If you start an **Investigator agent** or enable the opt-in `hogwatcher_processes` agent tool, process metadata (PIDs, command lines, and working directories) is sent to the selected model provider. Command-line arguments may contain sensitive flags or tokens; use **Hide completely** in settings to exclude sensitive utilities.
-- Investigator prompts instruct the agent to inspect read-only and not terminate processes, but hard enforcement depends on the session mode you select (for example `plan` or `read-only`) in **Settings -> Plugins -> Hogwatcher**.
-- Stop verifies PID plus process start time before signaling and excludes itself, the Paseo host process tree, unrecognized sessions, and working-directory-only matches from bulk actions. On Windows, ending a process is unconditional termination.
-- Memory figures report resident set size (RSS / working set), which can overcount shared pages across sibling worker processes compared to OS system monitors.
+- Local process scanning runs on the Paseo daemon host and sends no data to external servers by itself.
+- Starting an **Investigator agent** or enabling `hogwatcher_processes` sends process metadata (PIDs, command lines, and working directories) to the selected model provider. Command lines can contain sensitive flags or tokens; add sensitive utilities to **Hide completely**.
+- Investigator prompts instruct the agent to inspect read-only without stopping processes. Hard enforcement depends on the session mode you pick (such as `plan` or `read-only`) in **Settings -> Plugins -> Hogwatcher**.
+- Stop verifies PID and process start time before signaling. Bulk actions exclude the plugin itself, the Paseo host tree, unrecognized sessions, and working-directory-only matches. On Windows, ending a process terminates it unconditionally.
+- Memory figures report resident set size (RSS / working set), which can overcount shared pages across sibling worker processes compared to OS activity monitors.

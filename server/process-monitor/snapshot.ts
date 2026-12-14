@@ -166,6 +166,12 @@ export class SnapshotService {
     this.invalidate();
   }
 
+  markAgentActive(agentId: string): void {
+    if (this.knownEndedAgentIds.delete(agentId)) {
+      this.invalidate();
+    }
+  }
+
   markWorkspaceArchived(workspaceId: string): void {
     addBoundedId(this.knownArchivedWorkspaceIds, workspaceId);
     this.invalidate();
@@ -332,13 +338,33 @@ export class SnapshotService {
     for (const item of attributed) {
       const agent = item.agentId ? agents.get(item.agentId) : undefined;
       const ws = item.workspaceId ? workspaces.get(item.workspaceId) : undefined;
-      const positivelyEndedAgent =
-        item.agentId !== null &&
-        ((agent !== undefined && (agent.archivedAt !== null || agent.status === "closed")) ||
-          this.knownEndedAgentIds.has(item.agentId));
-      const positivelyArchivedWs =
-        item.workspaceId !== null &&
-        ((ws !== undefined && ws.archived) || this.knownArchivedWorkspaceIds.has(item.workspaceId));
+
+      // Live Paseo state always overrides cached lifecycle hook markers (an agent can close and reopen).
+      let positivelyEndedAgent = false;
+      if (item.agentId !== null) {
+        if (agent !== undefined) {
+          if (agent.archivedAt !== null || agent.status === "closed") {
+            positivelyEndedAgent = true;
+          } else {
+            this.knownEndedAgentIds.delete(item.agentId);
+          }
+        } else if (this.knownEndedAgentIds.has(item.agentId)) {
+          positivelyEndedAgent = true;
+        }
+      }
+
+      let positivelyArchivedWs = false;
+      if (item.workspaceId !== null) {
+        if (ws !== undefined) {
+          if (ws.archived) {
+            positivelyArchivedWs = true;
+          } else {
+            this.knownArchivedWorkspaceIds.delete(item.workspaceId);
+          }
+        } else if (this.knownArchivedWorkspaceIds.has(item.workspaceId)) {
+          positivelyArchivedWs = true;
+        }
+      }
 
       const isUnknownAgent =
         item.agentId !== null && !agent && !this.knownEndedAgentIds.has(item.agentId);
@@ -392,6 +418,7 @@ export class SnapshotService {
         listeningPorts,
         lastOutputAgoSeconds,
         command: item.proc.displayCommand,
+        fullCommand: item.proc.commandLine,
         attribution: item.attribution,
         detached: item.detached,
         stale,
