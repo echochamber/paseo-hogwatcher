@@ -52,11 +52,13 @@ export interface InvestigateConfirmTarget {
 function HoverIconButton({
   icon,
   tooltip,
+  align = "right",
   colors,
   onPress,
 }: {
   icon: string;
   tooltip: string;
+  align?: "left" | "right";
   colors: ThemeColors;
   onPress: () => void;
 }) {
@@ -74,9 +76,9 @@ function HoverIconButton({
         {({ pressed }) => (
           <View
             style={{
-              width: 28,
-              height: 28,
-              borderRadius: 6,
+              width: 24,
+              height: 24,
+              borderRadius: 5,
               borderWidth: 1,
               borderColor: colors.border,
               backgroundColor: colors.surface2,
@@ -85,7 +87,7 @@ function HoverIconButton({
               opacity: pressed ? 0.72 : 1,
             }}
           >
-            <Icon name={icon} size={13} color={colors.foregroundMuted} />
+            <Icon name={icon} size={12} color={colors.foregroundMuted} />
           </View>
         )}
       </Pressable>
@@ -96,7 +98,7 @@ function HoverIconButton({
           style={{
             position: "absolute",
             bottom: "100%",
-            left: 0,
+            ...(align === "right" ? { right: 0 } : { left: 0 }),
             marginBottom: 6,
             minWidth: Math.ceil(tooltip.length * 6.5) + 18,
             paddingHorizontal: 8,
@@ -143,7 +145,9 @@ export function ProcessDetailsModal({
   const stopVerb = capabilities?.gracefulStop === false ? "End" : "Stop";
   const isZombie = target?.proc.stateFlag === "zombie";
   const fullCommand = target?.proc.fullCommand || target?.proc.command || "";
-  const canExpandCommand = Boolean(target && fullCommand !== target.proc.command);
+  const inspectCommand = target
+    ? buildInspectProcessCommand(target.proc.pid, capabilities?.platform)
+    : "";
 
   useEffect(() => {
     setCommandExpanded(false);
@@ -221,56 +225,112 @@ export function ProcessDetailsModal({
               })()}
             />
 
-            <View
-              style={{
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface1,
-              }}
-            >
-              {canExpandCommand ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={commandExpanded ? "Collapse full command" : "Expand full command"}
-                  onPress={() => {
-                    if (commandExpanded && hasTextSelectionWeb()) return;
-                    setCommandExpanded((prev) => !prev);
-                  }}
+            {commandExpanded ? (
+              <View style={{ gap: 8 }}>
+                <View
                   style={{
-                    flexDirection: "row",
-                    alignItems: commandExpanded ? "flex-start" : "center",
-                    gap: 8,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface1,
                     padding: 10,
+                    gap: 6,
                   }}
                 >
-                  {({ pressed }) => (
-                    <>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Collapse commands"
+                      onPress={() => setCommandExpanded(false)}
+                      style={{ flex: 1 }}
+                    >
                       <Text
-                        selectable={commandExpanded}
-                        numberOfLines={commandExpanded ? undefined : 2}
                         style={{
-                          flex: 1,
-                          color: colors.foreground,
-                          fontSize: 12,
-                          fontFamily: MONO_FONT,
-                          opacity: pressed ? 0.78 : 1,
+                          color: colors.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: "600",
                         }}
                       >
-                        {commandExpanded ? fullCommand : target.proc.command}
+                        Command
                       </Text>
-                      <View style={{ padding: 2, margin: -2 }}>
-                        <Icon
-                          name={commandExpanded ? "ChevronUp" : "ChevronDown"}
-                          size={14}
-                          color={colors.foregroundMuted}
-                        />
-                      </View>
-                    </>
-                  )}
-                </Pressable>
-              ) : (
-                <View style={{ padding: 10 }}>
+                    </Pressable>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <HoverIconButton
+                        icon={copiedKind === "command" ? "Check" : "Copy"}
+                        tooltip="Copy process command"
+                        colors={colors}
+                        onPress={() => void handleCopy("command", fullCommand, "process command")}
+                      />
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Collapse commands"
+                        onPress={() => setCommandExpanded(false)}
+                        style={{ padding: 2 }}
+                      >
+                        <Icon name="ChevronUp" size={14} color={colors.foregroundMuted} />
+                      </Pressable>
+                    </View>
+                  </View>
+                  <Pressable
+                    onPress={() => {
+                      if (hasTextSelectionWeb()) return;
+                      setCommandExpanded(false);
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{
+                        color: colors.foreground,
+                        fontSize: 12,
+                        fontFamily: MONO_FONT,
+                      }}
+                    >
+                      {fullCommand}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                <View
+                  style={{
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface1,
+                    padding: 10,
+                    gap: 6,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: "600",
+                      }}
+                    >
+                      Inspect in terminal
+                    </Text>
+                    <HoverIconButton
+                      icon={copiedKind === "inspect" ? "Check" : "Copy"}
+                      tooltip="Copy terminal inspect command"
+                      colors={colors}
+                      onPress={() => void handleCopy("inspect", inspectCommand, "terminal command")}
+                    />
+                  </View>
                   <Text
                     selectable
                     style={{
@@ -279,11 +339,61 @@ export function ProcessDetailsModal({
                       fontFamily: MONO_FONT,
                     }}
                   >
-                    {fullCommand}
+                    {inspectCommand}
                   </Text>
                 </View>
-              )}
-            </View>
+              </View>
+            ) : (
+              <View
+                style={{
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: 10,
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Expand commands"
+                  onPress={() => setCommandExpanded(true)}
+                  style={{ flex: 1 }}
+                >
+                  {({ pressed }) => (
+                    <Text
+                      numberOfLines={2}
+                      style={{
+                        color: colors.foreground,
+                        fontSize: 12,
+                        fontFamily: MONO_FONT,
+                        opacity: pressed ? 0.78 : 1,
+                      }}
+                    >
+                      {target.proc.command}
+                    </Text>
+                  )}
+                </Pressable>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <HoverIconButton
+                    icon={copiedKind === "command" ? "Check" : "Copy"}
+                    tooltip="Copy process command"
+                    colors={colors}
+                    onPress={() => void handleCopy("command", fullCommand, "process command")}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Expand commands"
+                    onPress={() => setCommandExpanded(true)}
+                    style={{ padding: 2 }}
+                  >
+                    <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
+                  </Pressable>
+                </View>
+              </View>
+            )}
 
             <View>
               <DetailRow label="PID" value={String(target.proc.pid)} mono colors={colors} />
@@ -341,57 +451,34 @@ export function ProcessDetailsModal({
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "space-between",
+                justifyContent: "flex-end",
                 gap: 8,
                 paddingTop: 4,
               }}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <HoverIconButton
-                  icon={copiedKind === "command" ? "Check" : "Copy"}
-                  tooltip="Copy process command"
-                  colors={colors}
-                  onPress={() => void handleCopy("command", fullCommand, "process command")}
-                />
-                <HoverIconButton
-                  icon={copiedKind === "inspect" ? "Check" : "Terminal"}
-                  tooltip="Copy terminal inspect command"
-                  colors={colors}
-                  onPress={() =>
-                    void handleCopy(
-                      "inspect",
-                      buildInspectProcessCommand(target.proc.pid, capabilities?.platform),
-                      "terminal command",
-                    )
-                  }
-                />
-              </View>
-
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <QuietButton
+                label="Investigate"
+                disabled={investigating}
+                colors={colors}
+                onPress={() =>
+                  onInvestigate({
+                    key: `pid:${target.proc.pid}`,
+                    targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
+                    workspaceId: target.workspaceId,
+                    sessionTitle: target.sessionTitle,
+                    targetLabel: target.proc.command,
+                  })
+                }
+              />
+              {!isZombie ? (
                 <QuietButton
-                  label="Investigate"
-                  disabled={investigating}
+                  label={stopVerb}
+                  tone={target.isLingering ? "danger" : "default"}
+                  disabled={stopping}
                   colors={colors}
-                  onPress={() =>
-                    onInvestigate({
-                      key: `pid:${target.proc.pid}`,
-                      targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
-                      workspaceId: target.workspaceId,
-                      sessionTitle: target.sessionTitle,
-                      targetLabel: target.proc.command,
-                    })
-                  }
+                  onPress={() => onStop(target)}
                 />
-                {!isZombie ? (
-                  <QuietButton
-                    label={stopVerb}
-                    tone={target.isLingering ? "danger" : "default"}
-                    disabled={stopping}
-                    colors={colors}
-                    onPress={() => onStop(target)}
-                  />
-                ) : null}
-              </View>
+              ) : null}
             </View>
           </View>
         ) : null}
