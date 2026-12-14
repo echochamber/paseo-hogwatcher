@@ -23,6 +23,8 @@ export interface ObservedProcess extends ProcessRef {
     workspaceId: string | null;
   } | null;
   cwd: string | null;
+  /** True for OS-supervised services (macOS launchd jobs/app bundles, Linux distinct systemd services). */
+  osManagedService?: boolean;
 }
 
 export interface ProcessExtraDetails {
