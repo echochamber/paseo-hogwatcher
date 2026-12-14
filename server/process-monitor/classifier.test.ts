@@ -141,6 +141,92 @@ describe("snapshot details caching", () => {
     await service.getSnapshot(fakePaseo, true);
     assert.equal(inspectCalls, 2);
   });
+
+  it("heals knownEndedAgentIds when a previously closed agent reopens as running and exposes fullCommand", async () => {
+    const longCmd =
+      "/opt/homebrew/bin/node /Users/dev/.claude/plugins/marketplaces/manabot/dist/server/index.js --stdio --verbose";
+    const proc = makeProc({
+      pid: 77510,
+      ppid: 58469,
+      commandLine: longCmd,
+      displayCommand: "node /Users/dev/.claude/plugins/marketplaces/manabot/dist/...",
+      paseoEnv: { agentId: "agt_reopened", workspaceId: "wks_1" },
+    });
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        return [proc];
+      },
+      async inspectDetails() {
+        return new Map();
+      },
+      async stopProcess() {
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_1",
+                name: "App",
+                projectDisplayName: "acme",
+                workspaceDirectory: "/tmp/app",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+      agents: {
+        async list() {
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "agt_reopened",
+                  workspaceId: "wks_1",
+                  title: "Audit codebase",
+                  status: "running",
+                  archivedAt: null,
+                },
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    } as never;
+
+    const service = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "",
+      allowStalePatterns: "",
+      staleIdleMinutes: 60,
+    }));
+
+    // Simulate an earlier `agent.close.after` before the user reopened/resumed the same agent.
+    service.markAgentEnded("agt_reopened");
+
+    const snap = await service.getSnapshot(fakePaseo, true);
+    assert.equal(snap.data.lingeringSessions.length, 0);
+    assert.equal(snap.data.activeWorkspaces.length, 1);
+    assert.equal(snap.processByPid.get(77510)?.item.fullCommand, longCmd);
+  });
 });
 
 describe("attribution & sticky tracking", () => {
