@@ -115,6 +115,47 @@ export function parseProcNetTcpListening(content: string): Map<string, string> {
   return map;
 }
 
+const TERMINAL_SERVICE_RE =
+  /(?:^|\/)(?:gnome-terminal-server|konsole|kitty|alacritty|wezterm|ghostty|tilix|terminator|xfce4-terminal|mate-terminal|foot-server|tmux|screen)(?:@[^/]*)?\.service$/i;
+
+export function extractSystemdCgroupPath(cgroupContent: string): string | null {
+  let v1Systemd: string | null = null;
+  for (const rawLine of cgroupContent.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const firstColon = line.indexOf(":");
+    const secondColon = firstColon === -1 ? -1 : line.indexOf(":", firstColon + 1);
+    if (secondColon === -1) continue;
+    const hierarchy = line.slice(0, firstColon);
+    const controllers = line.slice(firstColon + 1, secondColon);
+    const cgroupPath = line.slice(secondColon + 1);
+    if (hierarchy === "0" && controllers === "") {
+      return cgroupPath;
+    }
+    if (controllers === "name=systemd") {
+      v1Systemd = cgroupPath;
+    }
+  }
+  return v1Systemd;
+}
+
+/**
+ * Returns true when a Linux process runs inside a dedicated systemd `.service` unit
+ * distinct from Paseo's own cgroup (excluding `user@<uid>.service` and terminal servers).
+ */
+export function isDistinctSystemdServiceCgroup(
+  procCgroupContent: string,
+  ownCgroupContent: string | null,
+): boolean {
+  const procPath = extractSystemdCgroupPath(procCgroupContent);
+  if (!procPath || !procPath.endsWith(".service")) return false;
+  if (/\/user@\d+\.service$/.test(procPath)) return false;
+  if (TERMINAL_SERVICE_RE.test(procPath)) return false;
+  const ownPath = ownCgroupContent ? extractSystemdCgroupPath(ownCgroupContent) : null;
+  if (ownPath && ownPath === procPath) return false;
+  return true;
+}
+
 async function readBootTimeSeconds(): Promise<number | null> {
   try {
     const content = await readFile("/proc/stat", "utf8");
@@ -148,10 +189,18 @@ async function readSystemConfig(): Promise<{ clockTicks: number; pageSize: numbe
 export function createLinuxInspector(): ProcessInspector {
   const myUid = typeof process.getuid === "function" ? process.getuid() : null;
   let sysConfigPromise: Promise<{ clockTicks: number; pageSize: number }> | null = null;
+  let ownCgroupPromise: Promise<string | null> | null = null;
 
   function getSysConfig() {
     if (!sysConfigPromise) sysConfigPromise = readSystemConfig();
     return sysConfigPromise;
+  }
+
+  function getOwnCgroup() {
+    if (!ownCgroupPromise) {
+      ownCgroupPromise = readFile("/proc/self/cgroup", "utf8").catch(() => null);
+    }
+    return ownCgroupPromise;
   }
 
   return {
@@ -168,9 +217,10 @@ export function createLinuxInspector(): ProcessInspector {
     },
 
     async listProcesses(nowMs: number): Promise<ObservedProcess[]> {
-      const [{ clockTicks, pageSize }, bootTimeSec, entries] = await Promise.all([
+      const [{ clockTicks, pageSize }, bootTimeSec, ownCgroup, entries] = await Promise.all([
         getSysConfig(),
         readBootTimeSeconds(),
+        getOwnCgroup(),
         readdir("/proc"),
       ]);
 
@@ -212,6 +262,13 @@ export function createLinuxInspector(): ProcessInspector {
             );
             const rssKb = Math.round((parsed.rssPages * pageSize) / 1024);
 
+            const paseoEnv = parseProcEnviron(environBuf);
+            let osManagedService = false;
+            if (!paseoEnv && cwdLink) {
+              const procCgroup = await readFile(`${dir}/cgroup`, "utf8").catch(() => "");
+              osManagedService = isDistinctSystemdServiceCgroup(procCgroup, ownCgroup);
+            }
+
             livePidSet.add(pid);
             rawList.push({
               pid,
@@ -227,8 +284,9 @@ export function createLinuxInspector(): ProcessInspector {
               reportedCpuPercent: null,
               state: parsed.state,
               stateFlag: parsed.stateFlag,
-              paseoEnv: parseProcEnviron(environBuf),
+              paseoEnv,
               cwd: cwdLink,
+              osManagedService,
             });
           } catch {
             // Process exited or is inaccessible during scan.

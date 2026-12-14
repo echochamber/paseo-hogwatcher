@@ -208,8 +208,8 @@ export function attributeProcesses(params: {
       }
     }
 
-    // 4. Workspace folder fallback (display-only; never bulk-stopped).
-    if (!attribution && proc.cwd) {
+    // 4. Workspace folder fallback (display-only; never bulk-stopped; skip OS-managed services).
+    if (!attribution && proc.cwd && !proc.osManagedService) {
       const matchedWs = matchWorkspaceByCwd(proc.cwd, workspacesByDirDesc, platform);
       if (matchedWs) {
         workspaceId = matchedWs.id;

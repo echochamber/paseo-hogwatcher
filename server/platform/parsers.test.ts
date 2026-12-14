@@ -8,6 +8,7 @@ import {
   parsePsDuration,
 } from "./darwin";
 import {
+  isDistinctSystemdServiceCgroup,
   parseProcCmdline,
   parseProcEnviron,
   parseProcNetTcpListening,
@@ -50,15 +51,40 @@ describe("darwin parsers", () => {
     assert.equal(stats.get(102)!.commandLine, "env FOO=1 node worker.js");
 
     const envOut = [
-      "100 make CC=clang test HOME=/Users/dev PASEO_AGENT_ID=agt_real PASEO_WORKSPACE_ID=wks_1",
-      "101 node script.js PASEO_AGENT_ID=spoofed HOME=/Users/dev PATH=/usr/bin",
+      "100 make CC=clang test HOME=/Users/dev PASEO_AGENT_ID=agt_real PASEO_WORKSPACE_ID=wks_1 XPC_SERVICE_NAME=0",
+      "101 node script.js PASEO_AGENT_ID=spoofed HOME=/Users/dev PATH=/usr/bin XPC_SERVICE_NAME=0",
       "102 env FOO=1 node worker.js PASEO_WORKSPACE_ID=wks_2",
     ].join("\n");
 
     const envs = parseDarwinPsEnvOutput(envOut, stats);
-    assert.deepEqual(envs.get(100), { agentId: "agt_real", workspaceId: "wks_1" });
+    assert.deepEqual(envs.get(100), {
+      paseoEnv: { agentId: "agt_real", workspaceId: "wks_1" },
+      osManagedService: false,
+    });
     assert.equal(envs.get(101), undefined);
-    assert.deepEqual(envs.get(102), { agentId: null, workspaceId: "wks_2" });
+    assert.deepEqual(envs.get(102), {
+      paseoEnv: { agentId: null, workspaceId: "wks_2" },
+      osManagedService: false,
+    });
+  });
+
+  it("detects launchd/app services via XPC_SERVICE_NAME and ignores spoofed argv values", () => {
+    const psOut = [
+      "200 1 0.1 20480 03-01:00:00 00:00:10 S node receiver.mjs",
+      "201 1 0.0 10240 05-00:00:00 00:00:05 S python3 -m http.server 8090",
+      "202 1 0.0 10240 00:01:00 00:00:01 S node app.js XPC_SERVICE_NAME=com.spoofed.svc",
+    ].join("\n");
+    const stats = parseDarwinPsOutput(psOut);
+    const envOut = [
+      "200 node receiver.mjs HOME=/Users/dev XPC_SERVICE_NAME=com.example.telemetry",
+      "201 python3 -m http.server 8090 HOME=/Users/dev XPC_SERVICE_NAME=0",
+      "202 node app.js XPC_SERVICE_NAME=com.spoofed.svc HOME=/Users/dev XPC_SERVICE_NAME=0",
+    ].join("\n");
+
+    const envs = parseDarwinPsEnvOutput(envOut, stats);
+    assert.deepEqual(envs.get(200), { paseoEnv: null, osManagedService: true });
+    assert.equal(envs.get(201), undefined);
+    assert.equal(envs.get(202), undefined);
   });
 
   it("extracts sorted listening TCP ports from lsof -F pn output", () => {
@@ -107,6 +133,36 @@ describe("linux /proc parsers", () => {
     const inodes = parseProcNetTcpListening(tcp);
     assert.equal(inodes.get("987654"), ":3000");
     assert.equal(inodes.get("111111"), undefined);
+  });
+
+  it("identifies distinct systemd service cgroups without matching scopes, own cgroup, or terminal servers", () => {
+    const own = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/paseo.service\n";
+    assert.equal(
+      isDistinctSystemdServiceCgroup(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/my-telemetry.service\n",
+        own,
+      ),
+      true,
+    );
+    assert.equal(isDistinctSystemdServiceCgroup(own, own), false);
+    assert.equal(
+      isDistinctSystemdServiceCgroup(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-123.scope\n",
+        own,
+      ),
+      false,
+    );
+    assert.equal(
+      isDistinctSystemdServiceCgroup(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-terminal-server.service\n",
+        own,
+      ),
+      false,
+    );
+    assert.equal(
+      isDistinctSystemdServiceCgroup("0::/user.slice/user-1000.slice/user@1000.service\n", own),
+      false,
+    );
   });
 });
 

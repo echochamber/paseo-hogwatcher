@@ -90,15 +90,20 @@ export function parseDarwinPsOutput(stdout: string): Map<number, ParsedPsRow> {
   return map;
 }
 
+export interface ParsedDarwinEnv {
+  paseoEnv: { agentId: string | null; workspaceId: string | null } | null;
+  osManagedService: boolean;
+}
+
 /**
- * Extracts PASEO_AGENT_ID and PASEO_WORKSPACE_ID strictly from the environment suffix
- * after `knownCommandLine`, so command-line arguments containing `PASEO_AGENT_ID=` cannot spoof attribution.
+ * Extracts PASEO_AGENT_ID, PASEO_WORKSPACE_ID, and launchd/app XPC_SERVICE_NAME strictly
+ * from the environment suffix after `knownCommandLine`, so command-line arguments cannot spoof them.
  */
 export function parseDarwinPsEnvOutput(
   stdout: string,
   commandByPid: ReadonlyMap<number, { commandLine: string }>,
-): Map<number, { agentId: string | null; workspaceId: string | null }> {
-  const map = new Map<number, { agentId: string | null; workspaceId: string | null }>();
+): Map<number, ParsedDarwinEnv> {
+  const map = new Map<number, ParsedDarwinEnv>();
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -119,11 +124,18 @@ export function parseDarwinPsEnvOutput(
     }
     const agentMatch = envSlice.match(/(?:^|\s)PASEO_AGENT_ID=([^\s]+)/);
     const wsMatch = envSlice.match(/(?:^|\s)PASEO_WORKSPACE_ID=([^\s]+)/);
-    if (agentMatch || wsMatch) {
-      map.set(pid, {
-        agentId: agentMatch?.[1] ?? null,
-        workspaceId: wsMatch?.[1] ?? null,
-      });
+    const xpcMatch = envSlice.match(/(?:^|\s)XPC_SERVICE_NAME=([^\s]+)/);
+    const xpcService = xpcMatch?.[1] ?? null;
+    const osManagedService = xpcService !== null && xpcService !== "0";
+    const paseoEnv =
+      agentMatch || wsMatch
+        ? {
+            agentId: agentMatch?.[1] ?? null,
+            workspaceId: wsMatch?.[1] ?? null,
+          }
+        : null;
+    if (paseoEnv || osManagedService) {
+      map.set(pid, { paseoEnv, osManagedService });
     }
   }
   return map;
@@ -278,6 +290,7 @@ export function createDarwinInspector(): ProcessInspector {
       const results: ObservedProcess[] = [];
       for (const row of stats.values()) {
         const cwd = cwds.get(row.pid)?.[0] ?? null;
+        const envInfo = envs.get(row.pid);
         const startedAtMs = Math.max(0, Math.round((nowMs - row.elapsedSeconds * 1000) / 1000) * 1000);
         const firstToken = row.commandLine.split(/\s+/)[0] || row.commandLine;
         results.push({
@@ -295,8 +308,9 @@ export function createDarwinInspector(): ProcessInspector {
           reportedCpuPercent: row.cpuPercent,
           state: row.state,
           stateFlag: row.stateFlag,
-          paseoEnv: envs.get(row.pid) ?? null,
+          paseoEnv: envInfo?.paseoEnv ?? null,
           cwd,
+          osManagedService: envInfo?.osManagedService ?? false,
         });
       }
       return results;

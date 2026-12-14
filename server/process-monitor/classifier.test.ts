@@ -198,6 +198,65 @@ describe("attribution & sticky tracking", () => {
     assert.equal(second.length, 1);
     assert.equal(second[0]!.agentId, "agt_1");
   });
+
+  it("skips OS-managed services in cwd fallback while still attributing shell orphans and Paseo-env processes", () => {
+    const workspaces = new Map([
+      [
+        "wks_1",
+        {
+          id: "wks_1",
+          name: "App",
+          projectName: "acme",
+          directory: "/tmp/app",
+          realDirectory: "/tmp/app",
+          archived: false,
+        },
+      ],
+    ]);
+
+    const launchdDaemon = makeProc({
+      pid: 7001,
+      ppid: 1,
+      paseoEnv: null,
+      cwd: "/tmp/app/telemetry",
+      osManagedService: true,
+      commandLine: "node receiver.mjs",
+      displayCommand: "node receiver.mjs",
+    });
+    const strayOrphan = makeProc({
+      pid: 7002,
+      ppid: 1,
+      paseoEnv: null,
+      cwd: "/tmp/app/demo",
+      osManagedService: false,
+      commandLine: "python3 -m http.server 8090",
+      displayCommand: "python3 -m http.server",
+    });
+    const explicitPaseo = makeProc({
+      pid: 7003,
+      ppid: 1,
+      paseoEnv: { agentId: null, workspaceId: "wks_1" },
+      cwd: "/tmp/app",
+      osManagedService: true,
+      commandLine: "node tagged.js",
+      displayCommand: "node tagged.js",
+    });
+
+    const attributed = attributeProcesses({
+      observed: [launchdDaemon, strayOrphan, explicitPaseo],
+      workspaces,
+      agents: new Map(),
+      stickyByPid: new Map(),
+      ignoreMatchers: [],
+      exemptMatchers: [],
+      platform: "darwin",
+    });
+
+    const pids = attributed.map((a) => a.proc.pid).sort();
+    assert.deepEqual(pids, [7002, 7003]);
+    assert.equal(attributed.find((a) => a.proc.pid === 7002)!.attribution, "cwd");
+    assert.equal(attributed.find((a) => a.proc.pid === 7003)!.attribution, "env");
+  });
 });
 
 describe("ProcessActivityTracker", () => {
