@@ -53,6 +53,8 @@ export const processItemSchema = z.object({
   stale: z.boolean(),
   staleLabel: z.string().nullable(),
   bulkStoppable: z.boolean(),
+  isDirectAgentRoot: z.boolean().optional(),
+  matchedExemptPattern: z.string().nullable().optional(),
 });
 export type ProcessItem = z.infer<typeof processItemSchema>;
 

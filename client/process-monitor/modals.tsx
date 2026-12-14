@@ -9,6 +9,7 @@ import type {
   ProcessItem,
   ProcessRef,
 } from "../../shared/process-monitor";
+import { buildWhitelistChoices } from "../../shared/process-monitor/units";
 import { MONO_FONT } from "../ui/mono";
 import { hasTextSelectionWeb } from "../web";
 import {
@@ -53,6 +54,8 @@ export function ProcessDetailsModal({
   onClose,
   onInvestigate,
   onStop,
+  onWhitelist,
+  onEditWhitelist,
 }: {
   target: ProcessDetailTarget | null;
   capabilities: PlatformCapabilities | null;
@@ -62,6 +65,8 @@ export function ProcessDetailsModal({
   onClose: () => void;
   onInvestigate: (next: InvestigateConfirmTarget) => void;
   onStop: (target: ProcessDetailTarget) => void;
+  onWhitelist: (target: ProcessDetailTarget) => void;
+  onEditWhitelist: () => void;
 }) {
   const [commandExpanded, setCommandExpanded] = useState(false);
   const stopVerb = capabilities?.gracefulStop === false ? "End" : "Stop";
@@ -228,40 +233,65 @@ export function ProcessDetailsModal({
               {target.proc.detached ? (
                 <DetailRow label="Detached" value="Yes" tone="warning" colors={colors} />
               ) : null}
+              {target.proc.matchedExemptPattern ? (
+                <DetailRow
+                  label="Whitelisted"
+                  value={target.proc.matchedExemptPattern}
+                  mono
+                  colors={colors}
+                />
+              ) : null}
             </View>
 
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "flex-end",
+                justifyContent: "space-between",
                 gap: 8,
                 paddingTop: 4,
               }}
             >
-              <QuietButton
-                label="Investigate"
-                disabled={investigating}
-                colors={colors}
-                onPress={() =>
-                  onInvestigate({
-                    key: `pid:${target.proc.pid}`,
-                    targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
-                    workspaceId: target.workspaceId,
-                    sessionTitle: target.sessionTitle,
-                    targetLabel: target.proc.command,
-                  })
-                }
-              />
-              {!isZombie ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                {target.proc.matchedExemptPattern ? (
+                  <QuietButton
+                    label="Edit Whitelist"
+                    colors={colors}
+                    onPress={onEditWhitelist}
+                  />
+                ) : target.isLingering || target.proc.stale ? (
+                  <QuietButton
+                    label="Whitelist Process"
+                    colors={colors}
+                    onPress={() => onWhitelist(target)}
+                  />
+                ) : null}
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <QuietButton
-                  label={stopVerb}
-                  tone={target.isLingering ? "danger" : "default"}
-                  disabled={stopping}
+                  label="Investigate"
+                  disabled={investigating}
                   colors={colors}
-                  onPress={() => onStop(target)}
+                  onPress={() =>
+                    onInvestigate({
+                      key: `pid:${target.proc.pid}`,
+                      targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
+                      workspaceId: target.workspaceId,
+                      sessionTitle: target.sessionTitle,
+                      targetLabel: target.proc.command,
+                    })
+                  }
                 />
-              ) : null}
+                {!isZombie ? (
+                  <QuietButton
+                    label={stopVerb}
+                    tone={target.isLingering ? "danger" : "default"}
+                    disabled={stopping}
+                    colors={colors}
+                    onPress={() => onStop(target)}
+                  />
+                ) : null}
+              </View>
             </View>
           </View>
         ) : null}
@@ -540,6 +570,217 @@ export function StopIdleConfirmModal({
             />
           </View>
         </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+export function WhitelistProcessModal({
+  target,
+  saving,
+  savedPattern,
+  colors,
+  onClose,
+  onConfirm,
+  onOpenSettings,
+}: {
+  target: ProcessDetailTarget | null;
+  saving: boolean;
+  savedPattern: string | null;
+  colors: ThemeColors;
+  onClose: () => void;
+  onConfirm: (pattern: string) => void;
+  onOpenSettings: () => void;
+}) {
+  const choices = target ? buildWhitelistChoices(target.proc) : [];
+  const [selectedId, setSelectedId] = useState<string>("");
+
+  useEffect(() => {
+    setSelectedId(choices[0]?.id ?? "");
+  }, [target?.proc.pid, target?.proc.startedAtMs]);
+
+  const activeChoice = choices.find((c) => c.id === selectedId) ?? choices[0] ?? null;
+
+  return (
+    <Modal
+      title="Whitelist Process"
+      icon={<Icon name="ShieldCheck" size={18} color={colors.foreground} />}
+      open={target !== null}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Modal.Content>
+        {target ? (
+          savedPattern ? (
+            <View style={{ gap: 14 }}>
+              <View
+                style={{
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  padding: 12,
+                  gap: 6,
+                }}
+              >
+                <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                  Added to whitelist
+                </Text>
+                <Text
+                  selectable
+                  style={{ color: colors.foregroundMuted, fontSize: 12, fontFamily: MONO_FONT }}
+                >
+                  {savedPattern}
+                </Text>
+              </View>
+
+              <Pressable
+                accessibilityRole="link"
+                onPress={onOpenSettings}
+                style={{ alignSelf: "flex-start" }}
+              >
+                {({ pressed }) => (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      opacity: pressed ? 0.72 : 1,
+                    }}
+                  >
+                    <Icon name="Settings" size={13} color={colors.accent} />
+                    <Text
+                      style={{
+                        color: colors.accent,
+                        fontSize: 12,
+                        fontWeight: "600",
+                      }}
+                    >
+                      Edit Whitelist in Settings
+                    </Text>
+                  </View>
+                )}
+              </Pressable>
+
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "flex-end",
+                  gap: 8,
+                }}
+              >
+                <QuietButton label="Done" colors={colors} onPress={onClose} />
+              </View>
+            </View>
+          ) : (
+            <View style={{ gap: 12 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                Choose what to never flag as idle or residual:
+              </Text>
+
+              <View style={{ gap: 8 }}>
+                {choices.map((choice) => {
+                  const selected = choice.id === activeChoice?.id;
+                  return (
+                    <Pressable
+                      key={choice.id}
+                      accessibilityRole="radio"
+                      accessibilityState={{ checked: selected }}
+                      onPress={() => setSelectedId(choice.id)}
+                    >
+                      {({ pressed }) => (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "flex-start",
+                            gap: 10,
+                            padding: 10,
+                            borderRadius: 8,
+                            borderWidth: 1,
+                            borderColor: selected ? colors.accent : colors.border,
+                            backgroundColor: selected ? colors.surface2 : colors.surface1,
+                            opacity: pressed ? 0.8 : 1,
+                          }}
+                        >
+                          <View
+                            style={{
+                              width: 15,
+                              height: 15,
+                              borderRadius: 8,
+                              borderWidth: 1.5,
+                              borderColor: selected ? colors.accent : colors.foregroundMuted,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              marginTop: 2,
+                            }}
+                          >
+                            {selected ? (
+                              <View
+                                style={{
+                                  width: 7,
+                                  height: 7,
+                                  borderRadius: 4,
+                                  backgroundColor: colors.accent,
+                                }}
+                              />
+                            ) : null}
+                          </View>
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <Text
+                              style={{
+                                color: colors.foreground,
+                                fontSize: 13,
+                                fontWeight: "600",
+                              }}
+                            >
+                              {choice.title}
+                            </Text>
+                            <Text
+                              style={{
+                                color: colors.foregroundMuted,
+                                fontSize: 11,
+                                fontFamily: MONO_FONT,
+                              }}
+                            >
+                              {choice.pattern}
+                            </Text>
+                            {choice.hint ? (
+                              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+                                {choice.hint}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
+                      )}
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "flex-end",
+                  gap: 8,
+                  paddingTop: 2,
+                }}
+              >
+                <QuietButton label="Cancel" colors={colors} onPress={onClose} />
+                <QuietButton
+                  label={saving ? "Saving..." : "Add rule"}
+                  disabled={saving || !activeChoice}
+                  colors={colors}
+                  onPress={() => {
+                    if (activeChoice) onConfirm(activeChoice.pattern);
+                  }}
+                />
+              </View>
+            </View>
+          )
+        ) : null}
       </Modal.Content>
     </Modal>
   );
