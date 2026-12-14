@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/echochamber/echochamber-paseo-hogwatcher.git"
+    "url": "git+https://github.com/echochamber/paseo-hogwatcher.git"
   },
   "files": [
     "paseo-plugin.json",
