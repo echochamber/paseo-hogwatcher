@@ -1,4 +1,4 @@
-# Paseo-Hogwatcher (`echochamber-paseo-hogwatcher`)
+# Paseo-Hogwatcher
 
 Paseo plugin that tracks CPU and memory usage by Paseo session and workspace, highlights residual or idle background processes, and lets you inspect or stop them.
 
