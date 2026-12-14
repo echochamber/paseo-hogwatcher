@@ -18,7 +18,7 @@ export interface FooterSnapshotSummary {
 export type WorkspaceBadgeSummary =
   | { kind: "none" }
   | { kind: "lingering"; count: number }
-  | { kind: "usage"; label: string };
+  | { kind: "usage"; memoryLabel: string | null; cpuLabel: string };
 
 const NONE_BADGE: WorkspaceBadgeSummary = { kind: "none" };
 const EMPTY_FOOTER: FooterSnapshotSummary = { trailingText: "", hasLingering: false };
@@ -78,10 +78,11 @@ export function useWorkspaceBadgeSummary(
       const showMem = ws.rssKb >= WORKSPACE_MEMORY_BADGE_MIN_KB;
       const showCpuOnly = !showMem && ws.cpuPercent >= WORKSPACE_CPU_BADGE_MIN_PERCENT;
       if (!showMem && !showCpuOnly) return NONE_BADGE;
-      const label = showMem
-        ? `${formatMemory(ws.rssKb)} · ${formatCpu(ws.cpuPercent)}`
-        : formatCpu(ws.cpuPercent);
-      return { kind: "usage", label };
+      return {
+        kind: "usage",
+        memoryLabel: showMem ? formatMemory(ws.rssKb) : null,
+        cpuLabel: formatCpu(ws.cpuPercent),
+      };
     },
     [workspaceId, showMemory],
   );

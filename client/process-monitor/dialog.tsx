@@ -1631,10 +1631,14 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
     );
   }
 
+  const summaryText = badge.memoryLabel
+    ? `${badge.memoryLabel} memory, ${badge.cpuLabel} CPU`
+    : `${badge.cpuLabel} CPU`;
+
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Inspect ${badge.label} in workspace`}
+      accessibilityLabel={`Inspect ${summaryText} in workspace`}
       onPress={(e) => {
         e?.stopPropagation?.();
         requestProcessMonitorModal({
@@ -1644,8 +1648,18 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
       }}
     >
       {({ pressed }) => (
-        <View style={{ opacity: pressed ? 0.68 : 1 }}>
-          <WorkspaceRowBadge icon="Cpu" label={badge.label} tone="muted" />
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            opacity: pressed ? 0.68 : 1,
+          }}
+        >
+          {badge.memoryLabel ? (
+            <WorkspaceRowBadge icon="MemoryStick" label={badge.memoryLabel} tone="muted" />
+          ) : null}
+          <WorkspaceRowBadge icon="Cpu" label={badge.cpuLabel} tone="muted" />
         </View>
       )}
     </Pressable>
