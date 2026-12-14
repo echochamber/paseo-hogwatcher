@@ -324,9 +324,26 @@ export class SnapshotService {
       }
     }
 
+    // Mark parent wrappers of active TCP listeners so wrappers (e.g. fnm/pnpm/tsx) are not flagged idle.
+    const ppidByPid = new Map<number, number>();
+    for (const p of observed) ppidByPid.set(p.pid, p.ppid);
+    const pidsWithListeningDescendant = new Set<number>();
+    for (const [pid, details] of extraDetailsByPid) {
+      if (details.listeningPorts.length === 0) continue;
+      let cursor = ppidByPid.get(pid) ?? 0;
+      for (let depth = 0; depth < 16 && cursor > 1; depth += 1) {
+        if (pidsWithListeningDescendant.has(cursor)) break;
+        pidsWithListeningDescendant.add(cursor);
+        const next = ppidByPid.get(cursor) ?? 0;
+        if (next === cursor) break;
+        cursor = next;
+      }
+    }
+
     const lingeringMap = new Map<string, AgentProcessGroup>();
     const unknownMap = new Map<string, AgentProcessGroup>();
     const activeTabsByWorkspace = new Map<string, Map<string, AgentProcessGroup>>();
+    const sharedProjectByWsId = new Map<string, string | null>();
     const processByPid = new Map<number, ProcessLookupEntry>();
 
     let totalCpu = 0;
@@ -366,9 +383,11 @@ export class SnapshotService {
         }
       }
 
+      const isSharedFolder = item.sharedProjectName !== undefined && item.workspaceId !== null;
       const isUnknownAgent =
         item.agentId !== null && !agent && !this.knownEndedAgentIds.has(item.agentId);
       const isUnknownWs =
+        !isSharedFolder &&
         item.agentId === null &&
         item.workspaceId !== null &&
         !ws &&
@@ -388,6 +407,7 @@ export class SnapshotService {
         isDirectAgentRoot: item.isDirectAgentRoot,
         exempt: item.exempt,
         listeningPorts,
+        hasListeningDescendant: pidsWithListeningDescendant.has(item.proc.pid),
         lastOutputAgoSeconds,
         staleIdleMinutes: currentSettings.staleIdleMinutes,
       });
@@ -522,6 +542,37 @@ export class SnapshotService {
       }
 
       const wsId = item.workspaceId ?? "unknown";
+      if (isSharedFolder) {
+        sharedProjectByWsId.set(wsId, item.sharedProjectName ?? null);
+        let wsTabs = activeTabsByWorkspace.get(wsId);
+        if (!wsTabs) {
+          wsTabs = new Map();
+          activeTabsByWorkspace.set(wsId, wsTabs);
+        }
+        const groupKey = `shared-cwd:${wsId}`;
+        addProcessToGroup(
+          wsTabs,
+          groupKey,
+          () => ({
+            id: groupKey,
+            kind: "workspace_cwd",
+            agentId: null,
+            workspaceId: wsId,
+            title: "Shared folder",
+            subtitle: null,
+            status: null,
+            lingering: false,
+            unknown: false,
+            staleCount: 0,
+            cpuPercent: 0,
+            rssKb: 0,
+            processes: [],
+          }),
+          processRow,
+        );
+        continue;
+      }
+
       if (!ws || ws.archived) {
         if (item.exempt) continue;
         if (positivelyArchivedWs) {
@@ -629,10 +680,11 @@ export class SnapshotService {
       const wsStale = tabs.reduce((sum, t) => sum + t.staleCount, 0);
       const wsLingering = lingeringCountByWorkspace.get(wsId) ?? 0;
 
+      const isShared = sharedProjectByWsId.has(wsId);
       activeWorkspaces.push({
         workspaceId: wsId,
-        projectName: ws?.projectName ?? null,
-        workspaceName: ws?.name ?? wsId.slice(0, 8),
+        projectName: isShared ? (sharedProjectByWsId.get(wsId) ?? null) : (ws?.projectName ?? null),
+        workspaceName: isShared ? "Shared folder" : (ws?.name ?? wsId.slice(0, 8)),
         cpuPercent: wsCpu,
         rssKb: wsRss,
         processCount: wsCount,

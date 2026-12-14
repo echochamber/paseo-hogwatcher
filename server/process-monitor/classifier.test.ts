@@ -227,6 +227,127 @@ describe("snapshot details caching", () => {
     assert.equal(snap.data.activeWorkspaces.length, 1);
     assert.equal(snap.processByPid.get(77510)?.item.fullCommand, longCmd);
   });
+
+  it("groups cwd-only processes under project Shared folder when 2+ workspaces share a directory and exempts listener wrappers from idle", async () => {
+    const sharedBg = makeProc({
+      pid: 9101,
+      ppid: 1,
+      paseoEnv: null,
+      cwd: "/tmp/shared-repo",
+      commandLine: "claude bg-spare --bg-spare",
+      displayCommand: "claude bg-spare --bg-spare",
+      rssKb: 200_000,
+    });
+    const wrapper = makeProc({
+      pid: 9102,
+      ppid: 1,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_a" },
+      cwd: "/tmp/shared-repo",
+      commandLine: "node /Users/dev/.local/state/fnm_multishells/run.js",
+      displayCommand: "node fnm_multishells/run.js",
+      elapsedSeconds: 10_000,
+      cpuTimeMs: 10,
+      rssKb: 30_000,
+    });
+    const serverChild = makeProc({
+      pid: 9103,
+      ppid: 9102,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_a" },
+      cwd: "/tmp/shared-repo",
+      commandLine: "node vite dev",
+      displayCommand: "node vite dev",
+      elapsedSeconds: 10_000,
+      cpuTimeMs: 10,
+      rssKb: 50_000,
+    });
+
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        return [sharedBg, wrapper, serverChild];
+      },
+      async inspectDetails() {
+        return new Map([
+          [9103, { listeningPorts: [":5185"], lastOutputAgoSeconds: null }],
+        ]);
+      },
+      async stopProcess() {
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_a",
+                name: "Workspace A",
+                projectDisplayName: "conflux-core",
+                workspaceDirectory: "/tmp/shared-repo",
+                archivingAt: null,
+              },
+              {
+                id: "wks_b",
+                name: "Workspace B",
+                projectDisplayName: "conflux-core",
+                workspaceDirectory: "/tmp/shared-repo",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+      agents: {
+        async list() {
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "agt_1",
+                  workspaceId: "wks_a",
+                  title: "Fix prompt",
+                  status: "running",
+                  archivedAt: null,
+                },
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    } as never;
+
+    const service = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "",
+      allowStalePatterns: "",
+      staleIdleMinutes: 60,
+    }));
+
+    const snap = await service.getSnapshot(fakePaseo, true);
+    const wsA = snap.data.activeWorkspaces.find((w) => w.workspaceId === "wks_a");
+    const sharedGroup = snap.data.activeWorkspaces.find((w) => w.workspaceId === "shared:conflux-core");
+    assert.ok(wsA);
+    assert.ok(sharedGroup);
+    assert.equal(wsA.processCount, 2); // Only wrapper + serverChild, NOT sharedBg!
+    assert.equal(sharedGroup.workspaceName, "Shared folder");
+    assert.equal(sharedGroup.projectName, "conflux-core");
+    assert.equal(sharedGroup.processCount, 1);
+    assert.equal(snap.processByPid.get(9102)?.item.stale, false); // Wrapper exempted because child listens on :5185
+  });
 });
 
 describe("attribution & sticky tracking", () => {

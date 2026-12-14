@@ -10,7 +10,7 @@ import type {
   ProcessRef,
 } from "../../shared/process-monitor";
 import { MONO_FONT } from "../ui/mono";
-import { attachNativeHoverTitle, hasTextSelectionWeb } from "../web";
+import { hasTextSelectionWeb } from "../web";
 import {
   type BreadcrumbItem,
   DetailRow,
@@ -115,9 +115,6 @@ export function ProcessDetailsModal({
             />
 
             <View
-              ref={(node) =>
-                attachNativeHoverTitle(node, !commandExpanded && canExpandCommand ? fullCommand : undefined)
-              }
               style={{
                 borderRadius: 8,
                 borderWidth: 1,
