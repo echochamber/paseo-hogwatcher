@@ -14,7 +14,7 @@ import {
   attributeProcesses,
 } from "./attribution";
 import { ProcessActivityTracker, roundCpu } from "./idle";
-import { compileCommandPatterns } from "./patterns";
+import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 
 export interface ProcessLookupEntry {
   item: ProcessItem;
@@ -324,21 +324,35 @@ export class SnapshotService {
       }
     }
 
-    // Mark parent wrappers of active TCP listeners so wrappers (e.g. fnm/pnpm/tsx) are not flagged idle.
+    // Mark parent wrappers of active TCP listeners so wrappers (e.g. fnm/pnpm/tsx) are not flagged idle,
+    // and collect inherited descendant listening ports so `port:<n>` rules cover `--watch` / supervisor parents.
     const ppidByPid = new Map<number, number>();
     for (const p of observed) ppidByPid.set(p.pid, p.ppid);
+    const directAgentRootPids = new Set<number>();
+    for (const item of attributed) {
+      if (item.isDirectAgentRoot) directAgentRootPids.add(item.proc.pid);
+    }
     const pidsWithListeningDescendant = new Set<number>();
+    const inheritedPortsByPid = new Map<number, Set<string>>();
     for (const [pid, details] of extraDetailsByPid) {
       if (details.listeningPorts.length === 0) continue;
       let cursor = ppidByPid.get(pid) ?? 0;
       for (let depth = 0; depth < 16 && cursor > 1; depth += 1) {
-        if (pidsWithListeningDescendant.has(cursor)) break;
         pidsWithListeningDescendant.add(cursor);
+        if (!directAgentRootPids.has(cursor)) {
+          let portSet = inheritedPortsByPid.get(cursor);
+          if (!portSet) {
+            portSet = new Set<string>();
+            inheritedPortsByPid.set(cursor, portSet);
+          }
+          for (const port of details.listeningPorts) portSet.add(port);
+        }
         const next = ppidByPid.get(cursor) ?? 0;
         if (next === cursor) break;
         cursor = next;
       }
     }
+    const portIgnoreMatchers = ignoreMatchers.filter((m) => m.port !== null);
 
     const lingeringMap = new Map<string, AgentProcessGroup>();
     const unknownMap = new Map<string, AgentProcessGroup>();
@@ -393,19 +407,44 @@ export class SnapshotService {
         !ws &&
         !this.knownArchivedWorkspaceIds.has(item.workspaceId);
 
-      const isConfirmedLingering =
-        !item.exempt && (item.agentId ? positivelyEndedAgent : positivelyArchivedWs);
-
       const extras = extraDetailsByPid.get(item.proc.pid);
       const listeningPorts = extras?.listeningPorts ?? [];
       const lastOutputAgoSeconds = extras?.lastOutputAgoSeconds ?? null;
+      const inheritedPorts = inheritedPortsByPid.get(item.proc.pid);
+      const effectivePorts =
+        inheritedPorts && inheritedPorts.size > 0
+          ? [...new Set([...listeningPorts, ...inheritedPorts])]
+          : listeningPorts;
+
+      if (
+        portIgnoreMatchers.length > 0 &&
+        matchesAnyPattern(
+          portIgnoreMatchers,
+          item.proc.commandLine,
+          item.proc.displayCommand,
+          effectivePorts,
+        )
+      ) {
+        continue;
+      }
+
+      const matchedExemptPattern = findMatchingPattern(
+        exemptMatchers,
+        item.proc.commandLine,
+        item.proc.displayCommand,
+        effectivePorts,
+      );
+      const isExempt = item.exempt || matchedExemptPattern !== null;
+
+      const isConfirmedLingering =
+        !isExempt && (item.agentId ? positivelyEndedAgent : positivelyArchivedWs);
 
       const { cpuPercent, stale, staleLabel } = this.activityTracker.evaluate({
         proc: item.proc,
         nowMs: scanStartMs,
         isLingering: isConfirmedLingering || isUnknownAgent || isUnknownWs,
         isDirectAgentRoot: item.isDirectAgentRoot,
-        exempt: item.exempt,
+        exempt: isExempt,
         listeningPorts,
         hasListeningDescendant: pidsWithListeningDescendant.has(item.proc.pid),
         lastOutputAgoSeconds,
@@ -419,7 +458,7 @@ export class SnapshotService {
       // Never bulk-stop cwd-only matches, unknown sessions, exempt processes, or zombies.
       const bulkStoppable =
         item.attribution !== "cwd" &&
-        !item.exempt &&
+        !isExempt &&
         !isUnknownAgent &&
         !isUnknownWs &&
         item.proc.stateFlag !== "zombie" &&
@@ -444,6 +483,8 @@ export class SnapshotService {
         stale,
         staleLabel,
         bulkStoppable,
+        isDirectAgentRoot: item.isDirectAgentRoot,
+        matchedExemptPattern,
       };
 
       processByPid.set(item.proc.pid, {

@@ -49,6 +49,26 @@ export async function executeStop(params: {
     }
   }
 
+  // Order targets top-down (parents before children) so supervisors (--watch, nodemon, pnpm)
+  // receive SIGTERM before their children and cannot respawn them.
+  const targetPidSet = new Set(resolvedTargets.map((t) => t.pid));
+  const depthCache = new Map<number, number>();
+  const getDepth = (pid: number): number => {
+    const cached = depthCache.get(pid);
+    if (cached !== undefined) return cached;
+    let depth = 0;
+    let cursor = snapshot.processByPid.get(pid)?.item.ppid ?? 0;
+    const seen = new Set<number>([pid]);
+    while (cursor > 1 && targetPidSet.has(cursor) && !seen.has(cursor) && depth < 16) {
+      seen.add(cursor);
+      depth += 1;
+      cursor = snapshot.processByPid.get(cursor)?.item.ppid ?? 0;
+    }
+    depthCache.set(pid, depth);
+    return depth;
+  };
+  resolvedTargets.sort((a, b) => getDepth(a.pid) - getDepth(b.pid));
+
   const seenPids = new Set<number>();
   for (const ref of resolvedTargets) {
     if (seenPids.has(ref.pid)) continue;

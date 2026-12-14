@@ -7,10 +7,15 @@ import {
   type StickyAttributionRecord,
 } from "./attribution";
 import { isInteractiveShell, isManagedToolServer, ProcessActivityTracker } from "./idle";
-import { compileCommandPatterns, matchesAnyPattern } from "./patterns";
+import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 import { SnapshotService, type SnapshotBundle } from "./snapshot";
 import { executeStop } from "./stop";
 import { buildScopeOptions, filterSnapshotByScope } from "../../shared/process-monitor/scope";
+import {
+  buildWhitelistChoices,
+  formatUnitPorts,
+  groupProcessUnits,
+} from "../../shared/process-monitor/units";
 
 function makeProc(overrides: Partial<ObservedProcess> = {}): ObservedProcess {
   return {
@@ -942,5 +947,239 @@ describe("idle false-positive guards and system command filters", () => {
       staleIdleMinutes: 60,
     });
     assert.equal(orphanedMcpEval.stale, true);
+  });
+});
+
+describe("port-qualified patterns, process-tree units, and whitelist choices", () => {
+  it("matches command + port:<n> rules and returns the matched rule string", () => {
+    const matchers = compileCommandPatterns(
+      "conflux-core-review-server/server/cli.mjs port:4317\nport:9999\n/vite/i port:57753",
+    );
+    assert.equal(
+      findMatchingPattern(
+        matchers,
+        "node /Users/dev/Code/conflux-core-review-server/server/cli.mjs serve",
+        "node cli.mjs",
+        [":4317"],
+      ),
+      "conflux-core-review-server/server/cli.mjs port:4317",
+    );
+    assert.equal(
+      findMatchingPattern(
+        matchers,
+        "node /Users/dev/Code/conflux-core-review-server/server/cli.mjs serve",
+        "node cli.mjs",
+        [":4318"],
+      ),
+      null,
+    );
+    assert.equal(findMatchingPattern(matchers, "any-cmd", "any-cmd", [":9999"]), "port:9999");
+    assert.equal(findMatchingPattern(matchers, "vite dev", "vite dev", ["57753"]), "/vite/i port:57753");
+  });
+
+  it("groups supervisor + child trees into one unit with top-down stopTargets while keeping agent roots flat", () => {
+    const baseItem = {
+      startedAtMs: 1_700_000_000_000,
+      elapsed: "01:00:00",
+      elapsedSeconds: 3600,
+      state: "S",
+      stateFlag: null,
+      lastOutputAgoSeconds: null,
+      attribution: "env" as const,
+      detached: false,
+      stale: false,
+      staleLabel: null,
+      bulkStoppable: true,
+    };
+
+    const units = groupProcessUnits(
+      [
+        {
+          ...baseItem,
+          pid: 100,
+          ppid: 1,
+          rssKb: 250_000,
+          cpuPercent: 1.0,
+          listeningPorts: [":61248"],
+          command: "antigravity acp",
+          isDirectAgentRoot: true,
+        },
+        {
+          ...baseItem,
+          pid: 101,
+          ppid: 100,
+          rssKb: 40_000,
+          cpuPercent: 0.0,
+          listeningPorts: [],
+          command: "node mcp-server.mjs",
+          isDirectAgentRoot: false,
+        },
+        {
+          ...baseItem,
+          pid: 200,
+          ppid: 1,
+          rssKb: 34_000,
+          cpuPercent: 0.1,
+          listeningPorts: [],
+          command: "node --watch server/cli.mjs",
+          isDirectAgentRoot: false,
+        },
+        {
+          ...baseItem,
+          pid: 201,
+          ppid: 200,
+          rssKb: 476_000,
+          cpuPercent: 0.4,
+          listeningPorts: [":4317"],
+          command: "server/cli.mjs serve",
+          isDirectAgentRoot: false,
+        },
+      ],
+      "memory",
+    );
+
+    // 200+201 collapse into 1 unit (510 MB), while 100 (agent root) and 101 stay separate.
+    assert.equal(units.length, 3);
+    assert.equal(units[0]!.root.pid, 200);
+    assert.equal(units[0]!.processes.length, 2);
+    assert.equal(units[0]!.rssKb, 510_000);
+    assert.deepEqual(units[0]!.listeningPorts, [":4317"]);
+    // Parent 200 must be signaled before child 201.
+    assert.deepEqual(
+      units[0]!.stopTargets.map((t) => t.pid),
+      [200, 201],
+    );
+    assert.equal(formatUnitPorts([":57753", ":4317", ":8080"], 2), ":4317, :8080 +1");
+  });
+
+  it("builds concrete whitelist choices with port-first default when listening", () => {
+    const choicesWithPort = buildWhitelistChoices({
+      pid: 57178,
+      ppid: 57155,
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent: 0.1,
+      rssKb: 476_000,
+      elapsed: "01:09:46",
+      elapsedSeconds: 4186,
+      state: "S",
+      stateFlag: null,
+      listeningPorts: [":4317"],
+      lastOutputAgoSeconds: null,
+      command: "node /Users/jschein/Code/conflux-core-review-server/server/cli.mjs",
+      fullCommand:
+        "/Users/jschein/.local/share/fnm/node /Users/jschein/Code/conflux-core-review-server/server/cli.mjs serve --multi-space",
+      attribution: "env",
+      detached: false,
+      stale: false,
+      staleLabel: null,
+      bulkStoppable: true,
+    });
+    assert.equal(choicesWithPort.length, 3);
+    assert.equal(
+      choicesWithPort[0]!.pattern,
+      "conflux-core-review-server/server/cli.mjs port:4317",
+    );
+    assert.equal(choicesWithPort[1]!.pattern, "conflux-core-review-server/server/cli.mjs");
+    assert.equal(choicesWithPort[2]!.pattern, "conflux-core-review-server");
+
+    const choicesNoPort = buildWhitelistChoices({
+      pid: 500,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent: 0,
+      rssKb: 10_000,
+      elapsed: "02:00:00",
+      elapsedSeconds: 7200,
+      state: "S",
+      stateFlag: null,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      command: "secret-lease _serve",
+      fullCommand: "secret-lease _serve --ttl 2h",
+      attribution: "cwd",
+      detached: false,
+      stale: true,
+      staleLabel: "idle 1h",
+      bulkStoppable: false,
+    });
+    assert.equal(choicesNoPort[0]!.pattern, "secret-lease _serve");
+    assert.equal(choicesNoPort[1]!.pattern, "secret-lease");
+  });
+
+  it("signals parent before child in executeStop even if child is passed first", async () => {
+    const stopOrder: number[] = [];
+    const baseItem = {
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent: 0,
+      rssKb: 10_000,
+      elapsed: "01:00:00",
+      elapsedSeconds: 3600,
+      state: "S",
+      stateFlag: null,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      command: "node",
+      attribution: "env" as const,
+      detached: false,
+      stale: false,
+      staleLabel: null,
+      bulkStoppable: true,
+    };
+    const parentItem = { ...baseItem, pid: 700, ppid: 1 };
+    const childItem = { ...baseItem, pid: 701, ppid: 700 };
+
+    const snapshot: SnapshotBundle = {
+      completedAtMs: Date.now(),
+      data: {
+        capturedAt: new Date().toISOString(),
+        capabilities: {
+          platform: "darwin",
+          supported: true,
+          unsupportedReason: null,
+          env: true,
+          cwd: true,
+          state: true,
+          ports: true,
+          outputAge: true,
+          gracefulStop: true,
+        },
+        totalCpuPercent: 0,
+        totalRssKb: 20_000,
+        totalProcessCount: 2,
+        lingeringProcessCount: 0,
+        lingeringRssKb: 0,
+        staleProcessCount: 0,
+        lingeringSessions: [],
+        unknownSessions: [],
+        activeWorkspaces: [],
+      },
+      processByPid: new Map([
+        [700, { item: parentItem, cwd: null, workspaceId: null, sessionTitle: null }],
+        [701, { item: childItem, cwd: null, workspaceId: null, sessionTitle: null }],
+      ]),
+    };
+
+    const inspector: ProcessInspector = {
+      capabilities: snapshot.data.capabilities,
+      listProcesses: async () => [],
+      inspectDetails: async () => new Map(),
+      stopProcess: async (ref) => {
+        stopOrder.push(ref.pid);
+        return { outcome: "stopped" };
+      },
+      dispose: async () => {},
+    };
+
+    const res = await executeStop({
+      scope: "pids",
+      targets: [
+        { pid: 701, startedAtMs: childItem.startedAtMs },
+        { pid: 700, startedAtMs: parentItem.startedAtMs },
+      ],
+      snapshot,
+      inspector,
+    });
+    assert.deepEqual(res.stopped, [700, 701]);
+    assert.deepEqual(stopOrder, [700, 701]);
   });
 });

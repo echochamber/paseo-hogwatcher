@@ -296,6 +296,20 @@ function SettingsSwitchRow({
 
 type ModalEditorField = "allowStalePatterns" | "ignorePatterns" | "extraInstructions";
 
+let pendingOpenWhitelistEditor = false;
+const whitelistEditorListeners: Array<() => void> = [];
+
+/**
+ * Signals the Hogwatcher settings screen to open the whitelist (`allowStalePatterns`) editor modal
+ * immediately upon mounting (or right away if already mounted).
+ */
+export function requestOpenWhitelistEditor(): void {
+  pendingOpenWhitelistEditor = true;
+  for (const listener of whitelistEditorListeners) {
+    listener();
+  }
+}
+
 export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(hogwatcherSettings);
   const fetchOptions = useRpc(processInvestigatorOptionsRpc);
@@ -358,6 +372,11 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
     setExtraInstructions(settings.values.extraInstructions);
     setIgnorePatterns(settings.values.ignorePatterns);
     setAllowStalePatterns(settings.values.allowStalePatterns);
+    if (pendingOpenWhitelistEditor) {
+      pendingOpenWhitelistEditor = false;
+      setEditingField("allowStalePatterns");
+      setModalDraft(settings.values.allowStalePatterns);
+    }
     setStaleIdleMinutes(String(settings.values.staleIdleMinutes));
     setShowWorkspaceMemoryBadge(settings.values.showWorkspaceMemoryBadge);
     setBadgeMinMemoryMb(String(settings.values.workspaceBadgeMinMemoryMb));
@@ -536,6 +555,25 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
     if (ok) toast.show("Reset to defaults", { variant: "success" });
   }
 
+  const allowStalePatternsRef = useRef(allowStalePatterns);
+  allowStalePatternsRef.current = allowStalePatterns;
+
+  useEffect(() => {
+    const onRequest = () => {
+      if (!pendingOpenWhitelistEditor) return;
+      if (settings.status !== "ready") return;
+      pendingOpenWhitelistEditor = false;
+      setEditingField("allowStalePatterns");
+      setModalDraft(allowStalePatternsRef.current);
+    };
+    whitelistEditorListeners.push(onRequest);
+    onRequest();
+    return () => {
+      const idx = whitelistEditorListeners.indexOf(onRequest);
+      if (idx !== -1) whitelistEditorListeners.splice(idx, 1);
+    };
+  }, [settings.status]);
+
   const { colors } = theme;
   const isPatternModal =
     editingField === "allowStalePatterns" || editingField === "ignorePatterns";
@@ -546,7 +584,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
         ? "Hide matching processes"
         : "Extra instructions";
   const modalDescription = isPatternModal
-    ? "One substring or /regex/ per line, matched against the command line."
+    ? "One substring or /regex/ per line. Optional port:<n> qualifier (e.g. my-app port:4317)."
     : "Appended to the prompt whenever you start an investigator agent.";
   const modalPlaceholder = isPatternModal
     ? "secret-lease _serve\ncloud_sql_proxy"

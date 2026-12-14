@@ -33,6 +33,12 @@ import {
   filterSnapshotByScope,
   isSameScope,
 } from "../../shared/process-monitor/scope";
+import {
+  type ProcessUnit,
+  collectUniquePorts,
+  formatUnitPorts,
+  groupProcessUnits,
+} from "../../shared/process-monitor/units";
 import { MONO_FONT } from "../ui/mono";
 import {
   MetricColumns,
@@ -50,7 +56,9 @@ import {
   ProcessDetailsModal,
   type ProcessHierarchy,
   StopIdleConfirmModal,
+  WhitelistProcessModal,
 } from "./modals";
+import { requestOpenWhitelistEditor } from "./settings";
 import {
   formatCpu,
   formatMemory,
@@ -106,11 +114,15 @@ function SessionProcessesBody({
     initialOptions?.expandWorkspaceId ? { [initialOptions.expandWorkspaceId]: true } : {},
   );
   const [expandedTabs, setExpandedTabs] = useState<Record<string, boolean>>({});
+  const [expandedUnits, setExpandedUnits] = useState<Record<string, boolean>>({});
   const [stoppingPids, setStoppingPids] = useState<Set<number>>(new Set());
   const [investigatingKey, setInvestigatingKey] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const [detailTarget, setDetailTarget] = useState<ProcessDetailTarget | null>(null);
+  const [whitelistTarget, setWhitelistTarget] = useState<ProcessDetailTarget | null>(null);
+  const [savingWhitelist, setSavingWhitelist] = useState(false);
+  const [savedWhitelistPattern, setSavedWhitelistPattern] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<InvestigateConfirmTarget | null>(null);
   const [hoveredProcKey, setHoveredProcKey] = useState<string | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -126,6 +138,7 @@ function SessionProcessesBody({
   const [loadingOptions, setLoadingOptions] = useState(false);
 
   const { data, isLoading, error } = useProcessSnapshot(true);
+  const settings = useSettings(hogwatcherSettings);
   const forceRefresh = useForceRefreshProcessSnapshot();
   const stopProcesses = useRpc(processKillRpc);
   const investigateProcesses = useRpc(processInvestigateRpc);
@@ -378,6 +391,54 @@ function SessionProcessesBody({
     setHoveredProcKey((prev) => (!procKey || prev === procKey ? null : prev));
   }
 
+  function openWhitelistSettings() {
+    setWhitelistTarget(null);
+    setSavedWhitelistPattern(null);
+    setDetailTarget(null);
+    onCloseParent?.();
+    requestOpenWhitelistEditor();
+    client.openSettings("hogwatcher");
+  }
+
+  async function handleAddWhitelistRule(pattern: string) {
+    const trimmed = pattern.trim();
+    if (!trimmed) return;
+    if (settings.status !== "ready") {
+      toast.error("Settings are still loading. Try again in a moment.");
+      return;
+    }
+    setSavingWhitelist(true);
+    try {
+      const existingLines = settings.values.allowStalePatterns
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const alreadyPresent = existingLines.some(
+        (line) => line.toLowerCase() === trimmed.toLowerCase(),
+      );
+      const nextPatterns = alreadyPresent
+        ? existingLines.join("\n")
+        : [...existingLines, trimmed].join("\n");
+      const ok = await settings.save(
+        {
+          ...settings.values,
+          allowStalePatterns: nextPatterns,
+        },
+        settings.revision,
+      );
+      if (ok) {
+        setSavedWhitelistPattern(trimmed);
+        void forceRefresh().catch(() => {});
+      } else {
+        toast.error("Could not save whitelist rule.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save whitelist rule.");
+    } finally {
+      setSavingWhitelist(false);
+    }
+  }
+
   function renderProcessRow(proc: ProcessItem, context: ProcessHierarchy) {
     const rowKey = `${proc.pid}:${proc.startedAtMs}`;
     const busy = stoppingPids.has(proc.pid);
@@ -387,6 +448,10 @@ function SessionProcessesBody({
     const fullCommand = proc.fullCommand || proc.command;
     const hasHoverTooltip = fullCommand !== proc.command || proc.command.length > 26;
     const isHovered = hasHoverTooltip && hoveredProcKey === rowKey;
+    const portLabel =
+      context.isLingering && !proc.isDirectAgentRoot && proc.listeningPorts.length > 0
+        ? formatUnitPorts(proc.listeningPorts)
+        : "";
 
     return (
       <View
@@ -427,6 +492,13 @@ function SessionProcessesBody({
                 {proc.stale && proc.staleLabel ? (
                   <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11 }}>
                     {proc.staleLabel}
+                  </Text>
+                ) : portLabel ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: colors.foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}
+                  >
+                    {portLabel}
                   </Text>
                 ) : null}
               </View>
@@ -509,6 +581,138 @@ function SessionProcessesBody({
     );
   }
 
+  function renderProcessUnit(unit: ProcessUnit, context: ProcessHierarchy) {
+    if (unit.processes.length <= 1) {
+      return renderProcessRow(unit.root, context);
+    }
+
+    const isExpanded = expandedUnits[unit.key] ?? false;
+    const anyBusy = unit.stopTargets.some((t) => stoppingPids.has(t.pid));
+    const investigateKey = `unit:${unit.key}`;
+    const investigating = investigatingKey === investigateKey;
+    const portsText = !unit.root.isDirectAgentRoot ? formatUnitPorts(unit.listeningPorts) : "";
+    const metaParts = [`${unit.processes.length} procs`];
+    if (portsText) metaParts.push(portsText);
+    const metaLine = metaParts.join(" · ");
+
+    return (
+      <View key={`unit-${unit.key}`} style={{ gap: 2 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            paddingVertical: 5,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${isExpanded ? "Collapse" : "Expand"} ${unit.root.command} (${unit.processes.length} processes)`}
+            onPress={() =>
+              setExpandedUnits((prev) => ({ ...prev, [unit.key]: !isExpanded }))
+            }
+            style={{
+              flex: 1,
+              minWidth: 0,
+              flexDirection: "row",
+              alignItems: "flex-start",
+              gap: 6,
+            }}
+          >
+            {({ pressed }) => (
+              <>
+                <View style={{ paddingTop: 2 }}>
+                  <Icon
+                    name={isExpanded ? "ChevronDown" : "ChevronRight"}
+                    size={12}
+                    color={colors.foregroundMuted}
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 0, opacity: pressed ? 0.72 : 1, gap: 2 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foreground,
+                      fontSize: 12,
+                      fontFamily: MONO_FONT,
+                    }}
+                  >
+                    {unit.root.command}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: unit.stale ? colors.statusWarning : colors.foregroundMuted,
+                      fontSize: 11,
+                      fontFamily: unit.stale ? undefined : MONO_FONT,
+                    }}
+                  >
+                    {unit.stale && unit.staleLabel ? `${unit.processes.length} procs · ${unit.staleLabel}` : metaLine}
+                  </Text>
+                </View>
+              </>
+            )}
+          </Pressable>
+
+          <MetricColumns
+            memory={formatMemory(unit.rssKb)}
+            cpu={formatCpu(unit.cpuPercent)}
+            compact={compact}
+            colors={colors}
+            secondaryAction={
+              <QuietIconButton
+                icon="Search"
+                label={`Investigate ${unit.root.command} (${unit.processes.length} processes) with agent`}
+                disabled={investigatingKey !== null}
+                colors={colors}
+                onPress={() =>
+                  openInvestigateConfirm({
+                    key: investigateKey,
+                    targets: unit.stopTargets,
+                    workspaceId: context.workspaceId,
+                    sessionTitle: context.sessionTitle,
+                    targetLabel: `${unit.root.command} (${pluralize(unit.processes.length, "process", "processes")})`,
+                  })
+                }
+              />
+            }
+            action={
+              !unit.allZombie ? (
+                <QuietButton
+                  label={investigating ? "..." : stopVerb}
+                  tone={context.isLingering ? "danger" : "default"}
+                  disabled={anyBusy || investigating}
+                  colors={colors}
+                  onPress={() =>
+                    void handleStop({
+                      scope: "pids",
+                      targets: unit.stopTargets,
+                      label: unit.root.command,
+                    })
+                  }
+                />
+              ) : undefined
+            }
+          />
+        </View>
+
+        {isExpanded ? (
+          <View
+            style={{
+              marginLeft: 12,
+              paddingLeft: 10,
+              borderLeftWidth: 1,
+              borderLeftColor: colors.border,
+            }}
+          >
+            {unit.processes.map((proc) => renderProcessRow(proc, context))}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
   function renderSessionCard(session: AgentProcessGroup, isUnknown: boolean) {
     const refs: ProcessRef[] = session.processes.map((p) => ({
       pid: p.pid,
@@ -523,6 +727,15 @@ function SessionProcessesBody({
     const containsHover =
       hoveredProcKey !== null &&
       session.processes.some((p) => `${p.pid}:${p.startedAtMs}` === hoveredProcKey);
+
+    const sessionUnits = groupProcessUnits(session.processes, sortMode);
+    const sessionPorts = !isUnknown
+      ? formatUnitPorts(
+          collectUniquePorts(
+            session.processes.flatMap((p) => (p.isDirectAgentRoot ? [] : p.listeningPorts)),
+          ),
+        )
+      : "";
 
     return (
       <View
@@ -576,6 +789,7 @@ function SessionProcessesBody({
                 }}
               >
                 {pluralize(session.processes.length, "process", "processes")}
+                {sessionPorts ? ` · ${sessionPorts}` : ""}
               </Text>
             </View>
           </Pressable>
@@ -627,8 +841,8 @@ function SessionProcessesBody({
               paddingLeft: 22,
             }}
           >
-            {session.processes.map((proc) =>
-              renderProcessRow(proc, {
+            {sessionUnits.map((unit) =>
+              renderProcessUnit(unit, {
                 projectName: null,
                 workspaceName: null,
                 workspaceId: session.workspaceId,
@@ -746,8 +960,8 @@ function SessionProcessesBody({
               borderLeftColor: colors.border,
             }}
           >
-            {tab.processes.map((proc) =>
-              renderProcessRow(proc, {
+            {groupProcessUnits(tab.processes, sortMode).map((unit) =>
+              renderProcessUnit(unit, {
                 projectName: ws.projectName,
                 workspaceName: ws.workspaceName,
                 workspaceId: tab.workspaceId,
@@ -1525,6 +1739,12 @@ function SessionProcessesBody({
         colors={colors}
         onClose={() => setDetailTarget(null)}
         onInvestigate={openInvestigateConfirm}
+        onWhitelist={(target) => {
+          setDetailTarget(null);
+          setSavedWhitelistPattern(null);
+          setWhitelistTarget(target);
+        }}
+        onEditWhitelist={openWhitelistSettings}
         onStop={(target) => {
           setDetailTarget(null);
           void handleStop({
@@ -1533,6 +1753,19 @@ function SessionProcessesBody({
             label: target.proc.command,
           });
         }}
+      />
+
+      <WhitelistProcessModal
+        target={whitelistTarget}
+        saving={savingWhitelist}
+        savedPattern={savedWhitelistPattern}
+        colors={colors}
+        onClose={() => {
+          setWhitelistTarget(null);
+          setSavedWhitelistPattern(null);
+        }}
+        onConfirm={(pattern) => void handleAddWhitelistRule(pattern)}
+        onOpenSettings={openWhitelistSettings}
       />
 
       <InvestigateConfirmModal
