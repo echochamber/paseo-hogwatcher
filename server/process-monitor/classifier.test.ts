@@ -6,6 +6,7 @@ import { ProcessActivityTracker } from "./idle";
 import { compileCommandPatterns, matchesAnyPattern } from "./patterns";
 import { SnapshotService, type SnapshotBundle } from "./snapshot";
 import { executeStop } from "./stop";
+import { buildScopeOptions, filterSnapshotByScope } from "../../shared/process-monitor/scope";
 
 function makeProc(overrides: Partial<ObservedProcess> = {}): ObservedProcess {
   return {
@@ -468,5 +469,171 @@ describe("executeStop safety", () => {
     assert.equal(reuseRes.stopped.length, 0);
     assert.equal(reuseRes.failed.length, 1);
     assert.match(reuseRes.failed[0]!.error, /reused/i);
+  });
+});
+
+describe("snapshot scoping", () => {
+  it("filters by project, workspace, and session with recalculated totals and scope options", () => {
+    const mkItem = (pid: number, rssKb: number, cpuPercent: number) => ({
+      pid,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent,
+      rssKb,
+      elapsed: "00:10:00",
+      elapsedSeconds: 600,
+      state: "S",
+      stateFlag: null,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      command: `proc-${pid}`,
+      attribution: "env" as const,
+      detached: false,
+      stale: false,
+      staleLabel: null,
+      bulkStoppable: true,
+    });
+
+    const snapshot = {
+      capturedAt: new Date().toISOString(),
+      capabilities: {
+        platform: "darwin" as const,
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      totalCpuPercent: 18,
+      totalRssKb: 350_000,
+      totalProcessCount: 4,
+      lingeringProcessCount: 1,
+      lingeringRssKb: 50_000,
+      staleProcessCount: 0,
+      lingeringSessions: [
+        {
+          id: "agt_old",
+          kind: "agent" as const,
+          agentId: "agt_old",
+          workspaceId: "wks_1",
+          title: "Old session",
+          subtitle: "proj-a / WS 1 / archived",
+          status: "archived",
+          lingering: true,
+          unknown: false,
+          staleCount: 0,
+          cpuPercent: 1,
+          rssKb: 50_000,
+          processes: [mkItem(10, 50_000, 1)],
+        },
+      ],
+      unknownSessions: [],
+      activeWorkspaces: [
+        {
+          workspaceId: "wks_1",
+          projectName: "proj-a",
+          workspaceName: "WS 1",
+          cpuPercent: 12,
+          rssKb: 200_000,
+          processCount: 2,
+          lingeringCount: 1,
+          staleCount: 0,
+          tabs: [
+            {
+              id: "agt_1",
+              kind: "agent" as const,
+              agentId: "agt_1",
+              workspaceId: "wks_1",
+              title: "Tab 1",
+              subtitle: "running",
+              status: "running",
+              lingering: false,
+              unknown: false,
+              staleCount: 0,
+              cpuPercent: 10,
+              rssKb: 150_000,
+              processes: [mkItem(11, 150_000, 10)],
+            },
+            {
+              id: "terminal:wks_1",
+              kind: "terminal" as const,
+              agentId: null,
+              workspaceId: "wks_1",
+              title: "Workspace terminals",
+              subtitle: null,
+              status: null,
+              lingering: false,
+              unknown: false,
+              staleCount: 0,
+              cpuPercent: 2,
+              rssKb: 50_000,
+              processes: [mkItem(12, 50_000, 2)],
+            },
+          ],
+        },
+        {
+          workspaceId: "wks_2",
+          projectName: "proj-b",
+          workspaceName: "WS 2",
+          cpuPercent: 5,
+          rssKb: 100_000,
+          processCount: 1,
+          lingeringCount: 0,
+          staleCount: 0,
+          tabs: [
+            {
+              id: "agt_2",
+              kind: "agent" as const,
+              agentId: "agt_2",
+              workspaceId: "wks_2",
+              title: "Tab 2",
+              subtitle: "idle",
+              status: "idle",
+              lingering: false,
+              unknown: false,
+              staleCount: 0,
+              cpuPercent: 5,
+              rssKb: 100_000,
+              processes: [mkItem(13, 100_000, 5)],
+            },
+          ],
+        },
+      ],
+    };
+
+    const byProject = filterSnapshotByScope(snapshot, { kind: "project", projectName: "proj-a" });
+    assert.equal(byProject.activeWorkspaces.length, 1);
+    assert.equal(byProject.lingeringSessions.length, 1);
+    assert.equal(byProject.totalRssKb, 250_000);
+    assert.equal(byProject.totalCpuPercent, 13);
+    assert.equal(byProject.totalProcessCount, 3);
+
+    const byWs = filterSnapshotByScope(snapshot, { kind: "workspace", workspaceId: "wks_2" });
+    assert.equal(byWs.activeWorkspaces.length, 1);
+    assert.equal(byWs.lingeringSessions.length, 0);
+    assert.equal(byWs.totalRssKb, 100_000);
+    assert.equal(byWs.label.primary, "WS 2");
+    assert.equal(byWs.label.secondary, "proj-b");
+
+    const bySession = filterSnapshotByScope(snapshot, {
+      kind: "session",
+      sessionId: "agt_1",
+      workspaceId: "wks_1",
+    });
+    assert.equal(bySession.activeWorkspaces.length, 1);
+    assert.equal(bySession.activeWorkspaces[0]!.tabs.length, 1);
+    assert.equal(bySession.totalRssKb, 150_000);
+    assert.equal(bySession.totalCpuPercent, 10);
+    assert.equal(bySession.label.primary, "Tab 1");
+
+    const options = buildScopeOptions(snapshot);
+    assert.equal(options[0]!.scope.kind, "all");
+    assert.ok(options.some((o) => o.scope.kind === "project" && o.scope.projectName === "proj-a"));
+    assert.ok(options.some((o) => o.scope.kind === "workspace" && o.scope.workspaceId === "wks_1"));
+    assert.ok(options.some((o) => o.scope.kind === "session" && o.scope.sessionId === "agt_1"));
+    assert.ok(options.some((o) => o.isLingering && o.scope.kind === "session"));
   });
 });

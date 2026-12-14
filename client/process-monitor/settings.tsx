@@ -554,7 +554,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
             onPress={() => openModalEditor("ignorePatterns")}
           />
           <SettingsSwitchRow
-            label="Show memory on workspace rows"
+            label="Show memory and CPU on workspace rows"
             hint={
               <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                 <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>

@@ -1,13 +1,14 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
-import { formatMemory } from "../../shared/format";
+import { formatCpu, formatMemory } from "../../shared/format";
 import { type ProcessSnapshot, processSnapshotRpc } from "../../shared/process-monitor";
 
 export { formatCpu, formatMemory } from "../../shared/format";
 
 const QUERY_KEY = ["hogwatcher-process-monitor-snapshot"] as const;
 const WORKSPACE_MEMORY_BADGE_MIN_KB = 10 * 1024;
+const WORKSPACE_CPU_BADGE_MIN_PERCENT = 1;
 
 export interface FooterSnapshotSummary {
   trailingText: string;
@@ -17,7 +18,7 @@ export interface FooterSnapshotSummary {
 export type WorkspaceBadgeSummary =
   | { kind: "none" }
   | { kind: "lingering"; count: number }
-  | { kind: "memory"; label: string };
+  | { kind: "usage"; label: string };
 
 const NONE_BADGE: WorkspaceBadgeSummary = { kind: "none" };
 const EMPTY_FOOTER: FooterSnapshotSummary = { trailingText: "", hasLingering: false };
@@ -73,8 +74,14 @@ export function useWorkspaceBadgeSummary(
       }
       if (!showMemory) return NONE_BADGE;
       const ws = data.activeWorkspaces.find((w) => w.workspaceId === workspaceId);
-      if (!ws || ws.rssKb < WORKSPACE_MEMORY_BADGE_MIN_KB) return NONE_BADGE;
-      return { kind: "memory", label: formatMemory(ws.rssKb) };
+      if (!ws) return NONE_BADGE;
+      const showMem = ws.rssKb >= WORKSPACE_MEMORY_BADGE_MIN_KB;
+      const showCpuOnly = !showMem && ws.cpuPercent >= WORKSPACE_CPU_BADGE_MIN_PERCENT;
+      if (!showMem && !showCpuOnly) return NONE_BADGE;
+      const label = showMem
+        ? `${formatMemory(ws.rssKb)} · ${formatCpu(ws.cpuPercent)}`
+        : formatCpu(ws.cpuPercent);
+      return { kind: "usage", label };
     },
     [workspaceId, showMemory],
   );
