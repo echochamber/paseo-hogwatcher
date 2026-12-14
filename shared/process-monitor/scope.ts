@@ -77,14 +77,14 @@ export function filterSnapshotByScope(
       totalProcessCount: data.totalProcessCount,
       lingeringProcessCount: data.lingeringProcessCount,
       lingeringRssKb: data.lingeringRssKb,
-      label: { icon: "Filter", primary: "All workspaces", secondary: null },
+      label: { icon: "Filter", primary: "All", secondary: null },
     };
   }
 
   let lingeringSessions: AgentProcessGroup[] = [];
   let unknownSessions: AgentProcessGroup[] = [];
   let activeWorkspaces: WorkspaceProcessGroup[] = [];
-  let label: ScopeDisplayLabel = { icon: "Filter", primary: "All workspaces", secondary: null };
+  let label: ScopeDisplayLabel = { icon: "Filter", primary: "All", secondary: null };
 
   if (scope.kind === "project") {
     activeWorkspaces = data.activeWorkspaces.filter((w) => w.projectName === scope.projectName);
@@ -196,7 +196,7 @@ export function buildScopeOptions(data: ProcessSnapshot): ScopeOptionItem[] {
       scope: { kind: "all" },
       indent: 0,
       icon: "Filter",
-      label: "All workspaces",
+      label: "All",
       rssKb: data.totalRssKb,
     },
   ];

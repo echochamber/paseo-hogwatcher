@@ -850,7 +850,7 @@ function SessionProcessesBody({
   const isScoped = scope.kind !== "all";
   const scopeLabel = scoped?.label ?? {
     icon: "Filter" as const,
-    primary: "All workspaces",
+    primary: "All",
     secondary: null,
   };
 
@@ -960,17 +960,16 @@ function SessionProcessesBody({
           style={{
             flexDirection: "row",
             alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
+            gap: 6,
             paddingHorizontal: 16,
-            paddingVertical: 8,
+            paddingVertical: 6,
             borderBottomWidth: 1,
             borderBottomColor: colors.border,
             backgroundColor: colors.surface0,
             zIndex: scopeMenuOpen ? 35 : 5,
           }}
         >
-          <View style={{ position: "relative", flex: 1, minWidth: 0 }}>
+          <View style={{ position: "relative", flexShrink: 1, maxWidth: 260 }}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`Filter scope: ${scopeLabel.primary}`}
@@ -983,43 +982,35 @@ function SessionProcessesBody({
                     alignItems: "center",
                     alignSelf: "flex-start",
                     maxWidth: "100%",
-                    gap: 6,
-                    paddingVertical: 4,
-                    paddingHorizontal: 9,
+                    gap: 5,
+                    paddingVertical: 3,
+                    paddingHorizontal: 8,
                     borderRadius: 6,
                     borderWidth: 1,
-                    borderColor: isScoped ? colors.accent : colors.border,
-                    backgroundColor: colors.surface1,
+                    borderColor: colors.border,
+                    backgroundColor: isScoped ? colors.surface2 : colors.surface1,
                     opacity: pressed ? 0.75 : 1,
                   }}
                 >
                   <Icon
                     name={scopeLabel.icon}
-                    size={12}
+                    size={11}
                     color={isScoped ? colors.foreground : colors.foregroundMuted}
                   />
                   <Text
                     numberOfLines={1}
                     style={{
-                      color: colors.foreground,
-                      fontSize: 12,
+                      color: isScoped ? colors.foreground : colors.foregroundMuted,
+                      fontSize: 11,
                       fontWeight: isScoped ? "600" : "500",
                       flexShrink: 1,
                     }}
                   >
                     {scopeLabel.primary}
                   </Text>
-                  {scopeLabel.secondary ? (
-                    <Text
-                      numberOfLines={1}
-                      style={{ color: colors.foregroundMuted, fontSize: 11, flexShrink: 1 }}
-                    >
-                      {scopeLabel.secondary}
-                    </Text>
-                  ) : null}
                   <Icon
                     name={scopeMenuOpen ? "ChevronUp" : "ChevronDown"}
-                    size={12}
+                    size={11}
                     color={colors.foregroundMuted}
                   />
                 </View>
@@ -1030,10 +1021,10 @@ function SessionProcessesBody({
               <View
                 style={{
                   position: "absolute",
-                  top: 32,
+                  top: 28,
                   left: 0,
-                  right: 0,
-                  maxWidth: 420,
+                  width: 340,
+                  maxWidth: 380,
                   maxHeight: 320,
                   borderRadius: 8,
                   borderWidth: 1,
@@ -1130,7 +1121,7 @@ function SessionProcessesBody({
           {isScoped ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Show all workspaces"
+              accessibilityLabel="Clear scope filter"
               onPress={() => {
                 setScope({ kind: "all" });
                 setScopeMenuOpen(false);
@@ -1139,22 +1130,12 @@ function SessionProcessesBody({
               {({ pressed }) => (
                 <View
                   style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingVertical: 4,
-                    paddingHorizontal: 8,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: colors.surface1,
-                    opacity: pressed ? 0.72 : 1,
+                    padding: 4,
+                    borderRadius: 5,
+                    opacity: pressed ? 0.6 : 0.85,
                   }}
                 >
-                  <Icon name="X" size={11} color={colors.foregroundMuted} />
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
-                    Show all
-                  </Text>
+                  <Icon name="X" size={12} color={colors.foregroundMuted} />
                 </View>
               )}
             </Pressable>
