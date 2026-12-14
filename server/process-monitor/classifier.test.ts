@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ProcessInspector, ObservedProcess } from "../platform/types";
-import { attributeProcesses, type StickyAttributionRecord } from "./attribution";
-import { ProcessActivityTracker } from "./idle";
+import {
+  attributeProcesses,
+  isIgnoredSystemCommand,
+  type StickyAttributionRecord,
+} from "./attribution";
+import { isInteractiveShell, isManagedToolServer, ProcessActivityTracker } from "./idle";
 import { compileCommandPatterns, matchesAnyPattern } from "./patterns";
 import { SnapshotService, type SnapshotBundle } from "./snapshot";
 import { executeStop } from "./stop";
@@ -635,5 +639,101 @@ describe("snapshot scoping", () => {
     assert.ok(options.some((o) => o.scope.kind === "workspace" && o.scope.workspaceId === "wks_1"));
     assert.ok(options.some((o) => o.scope.kind === "session" && o.scope.sessionId === "agt_1"));
     assert.ok(options.some((o) => o.isLingering && o.scope.kind === "session"));
+  });
+});
+
+describe("idle false-positive guards and system command filters", () => {
+  it("ignores Paseo Helper, gitstatusd variants, and macOS .app Framework helpers", () => {
+    assert.equal(isIgnoredSystemCommand("(Paseo", "(Paseo Helper (Pl)"), true);
+    assert.equal(
+      isIgnoredSystemCommand(
+        "/Users/dev/.cache/gitstatus/gitstatusd-darwin-arm64",
+        "/Users/dev/.cache/gitstatus/gitstatusd-darwin-arm64 -G v1.5.4",
+      ),
+      true,
+    );
+    assert.equal(
+      isIgnoredSystemCommand(
+        "/Applications/Visual",
+        "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+      ),
+      true,
+    );
+    assert.equal(isIgnoredSystemCommand("node", "node server.js"), false);
+  });
+
+  it("distinguishes interactive prompt shells from script-running shells", () => {
+    assert.equal(isInteractiveShell("-zsh", "-zsh"), true);
+    assert.equal(isInteractiveShell("-/bin/zsh", "-/bin/zsh"), true);
+    assert.equal(isInteractiveShell("bash", "bash -l"), true);
+    assert.equal(isInteractiveShell("zsh", "zsh /Users/dev/scripts/build.zsh"), false);
+    assert.equal(isInteractiveShell("bash", "bash -c 'sleep 9999'"), false);
+  });
+
+  it("exempts live interactive shells and attached MCP/LSP servers from idle flags, but flags orphaned MCP servers", () => {
+    const tracker = new ProcessActivityTracker();
+    const nowMs = 1_700_030_000_000;
+
+    const shellEval = tracker.evaluate({
+      proc: makeProc({
+        pid: 9001,
+        executable: "-zsh",
+        commandLine: "-zsh",
+        elapsedSeconds: 86_400,
+        cpuTimeMs: 100,
+      }),
+      nowMs,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(shellEval.stale, false);
+
+    assert.equal(
+      isManagedToolServer("node /Users/dev/.claude/plugins/marketplaces/manabot/dist/index.js"),
+      true,
+    );
+    const liveMcpEval = tracker.evaluate({
+      proc: makeProc({
+        pid: 9002,
+        ppid: 11453,
+        orphaned: false,
+        executable: "node",
+        commandLine: "node /Users/dev/.claude/plugins/marketplaces/manabot/dist/index.js",
+        elapsedSeconds: 25_000,
+        cpuTimeMs: 100,
+      }),
+      nowMs,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(liveMcpEval.stale, false);
+
+    const orphanedMcpEval = tracker.evaluate({
+      proc: makeProc({
+        pid: 9003,
+        ppid: 1,
+        orphaned: true,
+        executable: "node",
+        commandLine: "node /Users/dev/.claude/plugins/marketplaces/manabot/dist/index.js",
+        elapsedSeconds: 25_000,
+        cpuTimeMs: 100,
+      }),
+      nowMs,
+      isLingering: false,
+      isDirectAgentRoot: false,
+      exempt: false,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      staleIdleMinutes: 60,
+    });
+    assert.equal(orphanedMcpEval.stale, true);
   });
 });
