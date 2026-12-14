@@ -36,6 +36,20 @@ paseo plugin reload hogwatcher
 paseo plugin ls hogwatcher
 ```
 
+## Branching & releases
+
+- `dev` (default branch): unstable integration branch for ongoing PRs.
+- `main`: stable release branch. Only PRs from `dev` (or `release/*`) may merge into `main`.
+- **CI** (`.github/workflows/ci.yml`): runs `pnpm run typecheck`, `pnpm test`, React Native client boundary checks, `OVERVIEW.md` registry checks, and `npm pack` verification on every PR and push.
+- **Prepare Release** (`.github/workflows/prepare-release.yml`): manual `workflow_dispatch` helper to open a version-bump PR into `dev` (`patch`/`minor`/`major`) or open the `dev -> main` release PR (`bump: none`).
+- **Release** (`.github/workflows/release.yml`): runs automatically on push to `main`. When `package.json`'s `version` is not yet tagged, it verifies typecheck/tests, packs the tarball, creates the `v<version>` tag and GitHub Release with generated notes, and optionally publishes to npm if `NPM_TOKEN` is configured.
+
+To install the latest stable release directly from Git:
+
+```bash
+paseo plugin add git:echochamber/paseo-hogwatcher --ref main
+```
+
 ## License
 
 Apache-2.0
