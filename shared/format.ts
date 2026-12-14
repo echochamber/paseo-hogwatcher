@@ -42,3 +42,15 @@ export function formatOutputAge(seconds: number): string {
   if (seconds < 60) return `${seconds}s ago`;
   return `${formatCompactDuration(seconds)} ago`;
 }
+
+/** Returns a read-only terminal command to inspect a PID on the daemon host OS. */
+export function buildInspectProcessCommand(pid: number, platform?: string): string {
+  const safePid = Math.max(1, Math.floor(pid));
+  if (platform === "win32") {
+    return `Get-CimInstance Win32_Process -Filter "ProcessId=${safePid}" | Format-List ProcessId,ParentProcessId,Name,CommandLine,WorkingSetSize,CreationDate`;
+  }
+  if (platform === "linux") {
+    return `ps -ww -o pid,ppid,pcpu,rss,etime,stat,args -p ${safePid}`;
+  }
+  return `ps -ww -o pid,ppid,pcpu,rss,etime,stat,command -p ${safePid}`;
+}

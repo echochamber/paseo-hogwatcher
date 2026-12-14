@@ -20,6 +20,7 @@ import {
   summarizeCommandLine,
   tokenizeCommandLine,
 } from "./paths";
+import { buildInspectProcessCommand } from "../../shared/format";
 import { parseWin32ProcessJson } from "./win32";
 
 describe("darwin parsers", () => {
@@ -230,5 +231,20 @@ describe("win32 parsers and cross-platform path helpers", () => {
     assert.equal(isInsideDir("C:\\Users\\Alex\\Repo2", "C:\\Users\\Alex\\Repo", "win32"), false);
     assert.equal(isInsideDir("/Users/alex/repo/sub", "/Users/alex/repo", "darwin"), true);
     assert.equal(isInsideDir("/Users/alex/repo-other", "/Users/alex/repo", "darwin"), false);
+  });
+
+  it("builds OS-appropriate terminal inspect commands per platform", () => {
+    assert.equal(
+      buildInspectProcessCommand(4242, "darwin"),
+      "ps -ww -o pid,ppid,pcpu,rss,etime,stat,command -p 4242",
+    );
+    assert.equal(
+      buildInspectProcessCommand(4242, "linux"),
+      "ps -ww -o pid,ppid,pcpu,rss,etime,stat,args -p 4242",
+    );
+    assert.match(
+      buildInspectProcessCommand(4242, "win32"),
+      /^Get-CimInstance Win32_Process -Filter "ProcessId=4242"/,
+    );
   });
 });
