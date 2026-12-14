@@ -624,7 +624,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
           {showWorkspaceMemoryBadge ? (
             <>
               <SettingsSelect
-                label="Badge memory threshold"
+                label="Memory threshold"
                 value={badgeMinMemoryMb}
                 options={BADGE_MEMORY_OPTIONS}
                 disabled={settings.saving}
@@ -635,7 +635,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
                 }}
               />
               <SettingsSelect
-                label="Badge CPU threshold"
+                label="CPU threshold"
                 value={badgeMinCpuPercent}
                 options={BADGE_CPU_OPTIONS}
                 disabled={settings.saving}
@@ -650,7 +650,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
           <SettingsSwitchRow
             label="Expose process tool to agents"
             hint="Adds hogwatcher_processes to interactive agents"
-            tooltip="Read-only tool for checking CPU, memory, and residual processes. Scoped to the current workspace by default."
+            tooltip="Read-only lookup for CPU, memory, and residual processes (workspace-scoped by default)."
             tooltipPlacement="above"
             value={enableAgentTool}
             disabled={settings.saving}
@@ -846,7 +846,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
         <Modal.Content scrollable>
           <View style={{ gap: 14 }}>
             <Text style={{ color: colors.foreground, fontSize: 13 }}>
-              Restores all Hogwatcher settings and custom pattern lists to their defaults.
+              Restores Hogwatcher settings and custom pattern lists to defaults.
             </Text>
             <View
               style={{
@@ -895,7 +895,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
                     <Text
                       style={{ color: colors.statusDanger, fontSize: 12, fontWeight: "600" }}
                     >
-                      Reset
+                      Reset settings
                     </Text>
                   </View>
                 )}

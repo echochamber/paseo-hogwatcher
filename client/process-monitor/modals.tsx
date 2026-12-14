@@ -269,10 +269,9 @@ export function InvestigateConfirmModal({
         {target ? (
           <View style={{ gap: 14 }}>
             <Text style={{ color: colors.foreground, fontSize: 13 }}>
-              Start an agent to inspect{" "}
+              Inspects{" "}
               <Text style={{ fontWeight: "600", fontFamily: MONO_FONT }}>{target.targetLabel}</Text>{" "}
-              and advise whether to keep or stop it. Process metadata is sent to the selected model
-              provider.
+              read-only and recommends keep or stop. Sends process metadata to the selected model.
             </Text>
 
             <View style={{ gap: 6 }}>
@@ -392,7 +391,7 @@ export function InvestigateConfirmModal({
             >
               <QuietButton label="Cancel" disabled={investigating} colors={colors} onPress={onClose} />
               <QuietButton
-                label={investigating ? "Starting..." : "Confirm"}
+                label={investigating ? "Starting..." : "Start agent"}
                 disabled={investigating}
                 colors={colors}
                 onPress={onConfirm}
@@ -481,7 +480,7 @@ export function StopIdleConfirmModal({
           >
             <QuietButton label="Cancel" colors={colors} onPress={onClose} />
             <QuietButton
-              label={gracefulStop ? "Stop" : "End"}
+              label={`${gracefulStop ? "Stop" : "End"} ${idleProcesses.length} idle`}
               tone="danger"
               disabled={busy}
               colors={colors}
