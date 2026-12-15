@@ -441,57 +441,107 @@ function SidebarScene({ annotations }: { annotations?: AnnotationSpec[] }) {
           overflow: "hidden",
         }}
       >
-        <View style={{ padding: 12, gap: 10 }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-            acme-web
-          </Text>
+        <View style={{ paddingHorizontal: 10, paddingVertical: 12, gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 6, paddingBottom: 2 }}>
+            <View
+              style={{
+                width: 17,
+                height: 17,
+                borderRadius: 4,
+                backgroundColor: "#1f5f5b",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: "#9ee6df", fontSize: 10, fontWeight: "700" }}>W</Text>
+            </View>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontWeight: "500" }}>
+              acme-web
+            </Text>
+          </View>
+
           <View
             testID="sidebar-ws-active"
             style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
               paddingHorizontal: 8,
-              paddingVertical: 6,
-              borderRadius: 6,
-              backgroundColor: colors.surface1,
+              paddingVertical: 7,
+              borderRadius: 8,
+              backgroundColor: "#1a212c",
+              gap: 3,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-              <Icon name="Layers" size={13} color={colors.foregroundMuted} />
-              <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
-                Refactor checkout totals
-              </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                <View
+                  style={{
+                    width: 5,
+                    height: 5,
+                    borderRadius: 99,
+                    backgroundColor: "#485260",
+                  }}
+                />
+                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "500", flexShrink: 1 }}>
+                  Refactor checkout totals
+                </Text>
+              </View>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>now</Text>
             </View>
-            <WorkspaceProcessBadge
-              workspaceId="ws-checkout"
-              theme={PASEO_DARK_THEME as never}
-            />
+            <View style={{ paddingLeft: 13 }}>
+              <WorkspaceProcessBadge
+                workspaceId="ws-checkout"
+                theme={PASEO_DARK_THEME as never}
+              />
+            </View>
           </View>
 
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600", marginTop: 4 }}>
-            acme-api
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 6, paddingTop: 6, paddingBottom: 2 }}>
+            <View
+              style={{
+                width: 17,
+                height: 17,
+                borderRadius: 4,
+                backgroundColor: "#7a4d24",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: "#f3cba0", fontSize: 10, fontWeight: "700" }}>A</Text>
+            </View>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12.5, fontWeight: "500" }}>
+              acme-api
+            </Text>
+          </View>
+
           <View
             style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
               paddingHorizontal: 8,
               paddingVertical: 6,
-              borderRadius: 6,
+              borderRadius: 8,
+              gap: 3,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-              <Icon name="Layers" size={13} color={colors.foregroundMuted} />
-              <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12.5 }}>
-                Upgrade Postgres driver
-              </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                <View
+                  style={{
+                    width: 5,
+                    height: 5,
+                    borderRadius: 99,
+                    backgroundColor: "#485260",
+                  }}
+                />
+                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12.5, flexShrink: 1 }}>
+                  Upgrade Postgres driver
+                </Text>
+              </View>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>24m</Text>
             </View>
-            <WorkspaceProcessBadge
-              workspaceId="ws-postgres"
-              theme={PASEO_DARK_THEME as never}
-            />
+            <View style={{ paddingLeft: 13 }}>
+              <WorkspaceProcessBadge
+                workspaceId="ws-postgres"
+                theme={PASEO_DARK_THEME as never}
+              />
+            </View>
           </View>
         </View>
 

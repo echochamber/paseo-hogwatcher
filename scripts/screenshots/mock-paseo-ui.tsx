@@ -232,34 +232,24 @@ export function WorkspaceRowBadge({
   onPress?: () => void;
 }) {
   const isWarn = tone === "warning";
+  const color = isWarn ? colors.statusWarning : colors.foregroundMuted;
   return (
     <Pressable
       onPress={onPress}
       style={{
         flexDirection: "row",
         alignItems: "center",
-        gap: 4,
-        paddingHorizontal: 6,
-        paddingVertical: 2,
-        borderRadius: 99,
-        borderWidth: 1,
-        borderColor: isWarn ? "rgba(217, 155, 67, 0.45)" : colors.border,
-        backgroundColor: isWarn ? "rgba(217, 155, 67, 0.14)" : colors.surface2,
+        gap: 5,
+        paddingVertical: 1,
       }}
     >
-      {icon ? (
-        <Icon
-          name={icon}
-          size={10}
-          color={isWarn ? colors.statusWarning : colors.foregroundMuted}
-        />
-      ) : null}
+      {icon ? <Icon name={icon} size={11} color={color} /> : null}
       <Text
         style={{
-          fontSize: 10.5,
-          fontWeight: "600",
+          fontSize: 11.5,
+          fontWeight: "400",
           fontVariant: ["tabular-nums"],
-          color: isWarn ? colors.statusWarning : colors.foregroundMuted,
+          color,
         }}
       >
         {label}
