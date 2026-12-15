@@ -44,8 +44,9 @@ jobs:
           git fetch origin main dev --tags
           dev_sha=$(git rev-parse origin/dev)
           main_sha=$(git rev-parse origin/main)
-          ahead=$(git rev-list --count "origin/main..origin/dev")
-          behind=$(git rev-list --count "origin/dev..origin/main")
+          ahead=$(git rev-list --no-merges --count "origin/main..origin/dev")
+          # Ignore merge commits on main (dev -> main release PRs use merge commits, while dev is squash-only).
+          behind=$(git rev-list --no-merges --count "origin/dev..origin/main")
 
           if [ "$behind" -ne 0 ]; then
             echo "::error::dev ($dev_sha) is behind main ($main_sha) by $behind commit(s). Merge main into dev first."
