@@ -198,10 +198,11 @@ fi
 
 ((behind == 0)) || die "origin/dev (${dev_sha:0:7}) is behind origin/main (${main_sha:0:7}) by $behind commit(s). Reconcile dev first."
 
-if [[ -n $ci_sha && $ci_sha == "$dev_sha" ]]; then
-  if [[ $ci_status != "completed" || $ci_conclusion != "success" ]]; then
-    die "Latest CI on origin/dev HEAD (${dev_sha:0:7}) is $ci_status/$ci_conclusion ($ci_url). Wait for green CI before releasing."
-  fi
+if [[ -z $ci_sha || $ci_sha != "$dev_sha" ]]; then
+  die "No completed CI run found for origin/dev HEAD (${dev_sha:0:7}). Wait for green CI before releasing."
+fi
+if [[ $ci_status != "completed" || $ci_conclusion != "success" ]]; then
+  die "Latest CI on origin/dev HEAD (${dev_sha:0:7}) is $ci_status/$ci_conclusion ($ci_url). Wait for green CI before releasing."
 fi
 
 if [[ $mode == "release" ]]; then

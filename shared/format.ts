@@ -1,3 +1,63 @@
+export function roundCpu(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function normalizePortNumber(raw: string): string {
+  return raw.trim().replace(/^:+/, "");
+}
+
+export function formatPort(raw: string): string {
+  const num = normalizePortNumber(raw);
+  return num ? `:${num}` : "";
+}
+
+export function splitPatternLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/** Splits a command line preserving quoted paths (e.g. `"C:\Program Files\nodejs\node.exe"`). */
+export function tokenizeCommandLine(commandLine: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) tokens.push(current);
+  return tokens;
+}
+
+export function compareByMetric(sortMode: "memory" | "cpu") {
+  return sortMode === "cpu"
+    ? (a: { rssKb: number; cpuPercent: number }, b: { rssKb: number; cpuPercent: number }) =>
+        b.cpuPercent - a.cpuPercent || b.rssKb - a.rssKb
+    : (a: { rssKb: number; cpuPercent: number }, b: { rssKb: number; cpuPercent: number }) =>
+        b.rssKb - a.rssKb || b.cpuPercent - a.cpuPercent;
+}
+
 export function formatMemory(rssKb: number): string {
   if (rssKb >= 1024 * 1024) {
     return `${(rssKb / (1024 * 1024)).toFixed(1)} GB`;
@@ -43,7 +103,6 @@ export function formatOutputAge(seconds: number): string {
   return `${formatCompactDuration(seconds)} ago`;
 }
 
-/** Returns a read-only terminal command to inspect a PID on the daemon host OS. */
 export function buildInspectProcessCommand(pid: number, platform?: string): string {
   const safePid = Math.max(1, Math.floor(pid));
   if (platform === "win32") {

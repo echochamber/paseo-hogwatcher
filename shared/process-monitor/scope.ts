@@ -1,3 +1,4 @@
+import { compareByMetric, roundCpu } from "../format";
 import type {
   AgentProcessGroup,
   ProcessSnapshot,
@@ -11,7 +12,7 @@ export type ProcessScope =
   | { kind: "session"; sessionId: string; workspaceId: string | null };
 
 export interface ScopeDisplayLabel {
-  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "Folder" | "Filter";
+  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "FolderOpen" | "Filter";
   primary: string;
   secondary: string | null;
 }
@@ -32,24 +33,57 @@ export interface ScopeOptionItem {
   key: string;
   scope: ProcessScope;
   indent: 0 | 1 | 2;
-  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "Folder" | "Filter" | "AlertTriangle";
+  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "FolderOpen" | "Filter" | "AlertTriangle";
   label: string;
   rssKb: number;
   isLingering?: boolean;
 }
 
-function roundCpu(value: number): number {
-  return Math.round(value * 10) / 10;
+export interface ProjectWorkspaceGroup {
+  key: string;
+  projectName: string | null;
+  workspaces: WorkspaceProcessGroup[];
+  rssKb: number;
+  cpuPercent: number;
 }
 
 function matchesSession(group: AgentProcessGroup, sessionId: string): boolean {
   return group.id === sessionId || group.agentId === sessionId;
 }
 
-function tabScopeIcon(kind: AgentProcessGroup["kind"]): "Bot" | "Terminal" | "Folder" {
+export function tabKindIcon(kind: AgentProcessGroup["kind"]): "Bot" | "Terminal" | "FolderOpen" {
   if (kind === "agent") return "Bot";
   if (kind === "terminal") return "Terminal";
-  return "Folder";
+  return "FolderOpen";
+}
+
+export function groupWorkspacesByProject(
+  workspaces: readonly WorkspaceProcessGroup[],
+  sortMode: "memory" | "cpu" = "memory",
+): ProjectWorkspaceGroup[] {
+  const cmp = compareByMetric(sortMode);
+  const byProject = new Map<string, ProjectWorkspaceGroup>();
+  for (const ws of workspaces) {
+    const key = ws.projectName ?? `__standalone__:${ws.workspaceId}`;
+    let group = byProject.get(key);
+    if (!group) {
+      group = {
+        key,
+        projectName: ws.projectName,
+        workspaces: [],
+        rssKb: 0,
+        cpuPercent: 0,
+      };
+      byProject.set(key, group);
+    }
+    group.workspaces.push(ws);
+    group.rssKb += ws.rssKb;
+    group.cpuPercent = roundCpu(group.cpuPercent + ws.cpuPercent);
+  }
+
+  return [...byProject.values()]
+    .map((group) => ({ ...group, workspaces: [...group.workspaces].sort(cmp) }))
+    .sort(cmp);
 }
 
 export function isSameScope(a: ProcessScope, b: ProcessScope): boolean {
@@ -133,13 +167,13 @@ export function filterSnapshotByScope(
     const lingeringHit = lingeringSessions[0] ?? unknownSessions[0] ?? null;
     if (matchedTab && matchedWs) {
       label = {
-        icon: tabScopeIcon(matchedTab.kind),
+        icon: tabKindIcon(matchedTab.kind),
         primary: matchedTab.title,
         secondary: [matchedWs.projectName, matchedWs.workspaceName].filter(Boolean).join(" / "),
       };
     } else if (lingeringHit) {
       label = {
-        icon: tabScopeIcon(lingeringHit.kind),
+        icon: tabKindIcon(lingeringHit.kind),
         primary: lingeringHit.title,
         secondary: lingeringHit.subtitle,
       };
@@ -201,19 +235,7 @@ export function buildScopeOptions(data: ProcessSnapshot): ScopeOptionItem[] {
     },
   ];
 
-  const byProject = new Map<string, { projectName: string | null; workspaces: WorkspaceProcessGroup[]; rssKb: number }>();
-  for (const ws of data.activeWorkspaces) {
-    const key = ws.projectName ?? `__standalone__:${ws.workspaceId}`;
-    let group = byProject.get(key);
-    if (!group) {
-      group = { projectName: ws.projectName, workspaces: [], rssKb: 0 };
-      byProject.set(key, group);
-    }
-    group.workspaces.push(ws);
-    group.rssKb += ws.rssKb;
-  }
-
-  const sortedProjects = [...byProject.values()].sort((a, b) => b.rssKb - a.rssKb);
+  const sortedProjects = groupWorkspacesByProject(data.activeWorkspaces, "memory");
   for (const proj of sortedProjects) {
     const baseIndent: 0 | 1 = proj.projectName ? 1 : 0;
     if (proj.projectName) {
@@ -227,8 +249,7 @@ export function buildScopeOptions(data: ProcessSnapshot): ScopeOptionItem[] {
       });
     }
 
-    const sortedWs = [...proj.workspaces].sort((a, b) => b.rssKb - a.rssKb);
-    for (const ws of sortedWs) {
+    for (const ws of proj.workspaces) {
       items.push({
         key: `ws:${ws.workspaceId}`,
         scope: { kind: "workspace", workspaceId: ws.workspaceId },
@@ -239,13 +260,13 @@ export function buildScopeOptions(data: ProcessSnapshot): ScopeOptionItem[] {
       });
 
       if (ws.tabs.length > 1) {
-        const sortedTabs = [...ws.tabs].sort((a, b) => b.rssKb - a.rssKb);
+        const sortedTabs = [...ws.tabs].sort(compareByMetric("memory"));
         for (const tab of sortedTabs) {
           items.push({
             key: `session:${ws.workspaceId}:${tab.id}`,
             scope: { kind: "session", sessionId: tab.id, workspaceId: ws.workspaceId },
             indent: (baseIndent === 1 ? 2 : 1) as 1 | 2,
-            icon: tabScopeIcon(tab.kind),
+            icon: tabKindIcon(tab.kind),
             label: tab.title,
             rssKb: tab.rssKb,
           });

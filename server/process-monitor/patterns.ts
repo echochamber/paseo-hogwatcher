@@ -1,3 +1,5 @@
+import { normalizePortNumber } from "../../shared/format";
+
 export interface CommandMatcher {
   raw: string;
   port: number | null;
@@ -9,13 +11,9 @@ const compiledPatternCache = new Map<string, readonly CommandMatcher[]>();
 
 const PORT_TOKEN_RE = /(?:^|\s)port:(\d{1,5})(?=\s|$)/i;
 
-function normalizePort(port: string): string {
-  return port.trim().replace(/^:+/, "");
-}
-
 /**
  * Compiles newline-separated substring or `/regex/flags` patterns.
- * Supports an optional `port:<n>` qualifier (e.g. `conflux-core-review-server port:4317` or `port:4317`).
+ * Supports an optional `port:<n>` qualifier (e.g. `my-server port:4317` or `port:4317`).
  * Strips stateful `g` and `y` regex flags so repeated `.test()` calls never alternate.
  */
 export function compileCommandPatterns(raw: string): readonly CommandMatcher[] {
@@ -45,7 +43,7 @@ export function compileCommandPatterns(raw: string): readonly CommandMatcher[] {
       continue;
     }
 
-    const regexMatch = commandPart.match(/^\/(.+)\/([gimsuy]*)$/);
+    const regexMatch = commandPart.match(/^\/((?:\\\/|[^/])+)\/([gimsuy]*)$/);
     if (regexMatch) {
       const safeFlags = (regexMatch[2] || "i").replace(/[gy]/g, "");
       try {
@@ -84,7 +82,7 @@ export function findMatchingPattern(
     if (matcher.port !== null) {
       if (!listeningPorts || listeningPorts.length === 0) continue;
       if (!normalizedPorts) {
-        normalizedPorts = new Set(listeningPorts.map(normalizePort));
+        normalizedPorts = new Set(listeningPorts.map(normalizePortNumber));
       }
       if (!normalizedPorts.has(String(matcher.port))) continue;
     }

@@ -6,24 +6,24 @@ Paseo plugin that tracks CPU and memory usage by Paseo session and workspace, hi
 
 ## What it does
 
-- **Cross-platform daemon inspection**:
-  - **macOS**: reads processes via `ps` and `lsof` (env, cwd, TCP ports, log age, POSIX states), skipping `launchd` services in cwd fallback.
+- **Daemon process inspection**:
+  - **macOS**: reads processes via `ps` (`lstart`, stats, `eww` env) and `lsof` (cwd, TCP ports, log age, POSIX states), skipping `launchd` services in cwd fallback.
   - **Linux**: reads `/proc` directly with no external binaries, skipping distinct systemd `.service` units in cwd fallback.
-  - **Windows**: runs one long-lived PowerShell `Win32_Process` helper behind capability flags (process tree, memory, CPU deltas, and unconditional **End**).
+  - **Windows**: currently reports unsupported until per-process session environment and working directory attribution are available.
 - **Session Processes modal & screen** (`Cmd+Opt+Shift+P` / `Ctrl+Alt+Shift+P`, Command Center, or Sidebar footer):
   - **Scope bar**: filter by **All**, **Project**, **Workspace**, or **Session** with scoped header totals and scope-safe bulk stop.
   - **Residual Processes**: verified archived/closed sessions pinned at the top with per-session **Stop** and a **Stop all** menu (**Residual** immediate, **Idle** confirmed). Unrecognized sessions and cwd-only matches are never bulk-stopped.
-  - **Active workspaces**: grouped by project and workspace, sortable by **Memory** or **CPU**, with **Open** to focus an agent tab and click-through **Process Details**.
-  - **Idle detection**: flags quiet/hung processes via delta CPU, two-sample hung I/O, `SIGSTOP` (`T`), zombies (`Z`), and log age. Exempts active TCP listeners, interactive prompt shells, live attached MCP/LSP servers, direct agent roots, and configured patterns.
+  - **Active workspaces & process-tree units**: grouped by project and workspace, sortable by **Memory** or **CPU**, with collapsible supervisor + child units (with listening port indicators and parent-before-child Stop), **Open** to focus an agent tab, and **Process Details** (with full command copy, OS-aware terminal inspect command copy, and one-click **Whitelist Process**).
+  - **Idle detection**: flags quiet/hung processes via delta CPU, two-sample hung I/O, `SIGSTOP` (`T`), zombies (`Z`), and log age. Exempts active TCP listeners and parent wrappers, interactive prompt shells, live attached MCP/LSP servers, direct agent roots, and configured patterns (including `port:<n>` rules).
   - **Investigate with agent**: confirmation modal with model picker that starts an agent to advise keep or stop.
 - **Sidebar footer & workspace badges**: total memory and residual count in the footer, plus clickable memory/CPU and lingering badges per workspace (visibility updates every 3 minutes to keep sidebar height stable).
 - **Opt-in agent tool (`hogwatcher_processes`)**: off by default; exposes read-only, workspace-scoped process lookup to interactive agents.
-- **Settings -> Plugins -> Hogwatcher**: idle threshold, newline-separated exempt/hide pattern editors, badge memory/CPU thresholds, agent tool toggle, and investigator model/mode/thinking pickers.
+- **Settings -> Plugins -> Hogwatcher**: idle threshold, newline-separated exempt/hide pattern editors (supporting `port:<n>`), badge memory/CPU thresholds, agent tool toggle, and investigator model/mode/thinking pickers.
 
 ## Requirements
 
 - Paseo `>=0.20.2`
-- macOS (`ps`, `lsof`), Linux (`/proc`), or Windows (`pwsh` or `powershell.exe`)
+- macOS (`ps`, `lsof`) or Linux (`/proc`)
 
 ## Local development
 

@@ -1,4 +1,5 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { roundCpu } from "../../shared/format";
 import type {
   AgentProcessGroup,
   ProcessItem,
@@ -12,8 +13,9 @@ import {
   type StickyAttributionRecord,
   type WorkspaceMeta,
   attributeProcesses,
+  sameProcessIdentity,
 } from "./attribution";
-import { ProcessActivityTracker, roundCpu } from "./idle";
+import { ProcessActivityTracker } from "./idle";
 import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 
 export interface ProcessLookupEntry {
@@ -37,12 +39,19 @@ export interface SnapshotSettings {
 
 const SNAPSHOT_CACHE_TTL_MS = 2500;
 const DETAILS_CACHE_TTL_MS = 15_000;
+const AGENT_REFRESH_CACHE_TTL_MS = 60_000;
 const MAX_TRACKED_ENDED_IDS = 2000;
+const MAX_CACHED_RESOLVED_AGENTS = 500;
 
 interface CachedProcessDetails {
   startedAtMs: number;
   fetchedAtMs: number;
   details: ProcessExtraDetails;
+}
+
+interface CachedResolvedAgent {
+  meta: AgentMeta | null;
+  fetchedAtMs: number;
 }
 
 function addBoundedId(set: Set<string>, id: string): void {
@@ -53,6 +62,20 @@ function addBoundedId(set: Set<string>, id: string): void {
     if (oldest !== undefined) set.delete(oldest);
   }
   set.add(id);
+}
+
+function setBoundedResolvedAgent(
+  cache: Map<string, CachedResolvedAgent>,
+  id: string,
+  entry: CachedResolvedAgent,
+): void {
+  if (cache.has(id)) {
+    cache.delete(id);
+  } else if (cache.size >= MAX_CACHED_RESOLVED_AGENTS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(id, entry);
 }
 
 async function listAllPages<T>(
@@ -109,7 +132,7 @@ async function listAllAgents(
 ): Promise<Map<string, AgentMeta>> {
   const entries = await listAllPages((cursor) =>
     paseo.agents.list({
-      filter: { includeArchived: true, includeInternal: true, includeBackground: true },
+      filter: { includeArchived: false, includeInternal: true, includeBackground: true },
       page: { limit: 200, ...(cursor ? { cursor } : {}) },
     }),
   );
@@ -148,13 +171,16 @@ function addProcessToGroup(
 
 export class SnapshotService {
   private readonly stickyByPid = new Map<number, StickyAttributionRecord>();
+  private readonly stableStartByPid = new Map<number, number>();
   private readonly activityTracker = new ProcessActivityTracker();
   private readonly knownEndedAgentIds = new Set<string>();
   private readonly knownArchivedWorkspaceIds = new Set<string>();
   private readonly detailsCache = new Map<number, CachedProcessDetails>();
+  private readonly resolvedAgentCache = new Map<string, CachedResolvedAgent>();
 
   private cached: SnapshotBundle | null = null;
   private inflight: Promise<SnapshotBundle> | null = null;
+  private pendingForceRefresh: Promise<SnapshotBundle> | null = null;
 
   constructor(
     private readonly inspector: ProcessInspector,
@@ -163,11 +189,14 @@ export class SnapshotService {
 
   markAgentEnded(agentId: string): void {
     addBoundedId(this.knownEndedAgentIds, agentId);
+    this.resolvedAgentCache.delete(agentId);
     this.invalidate();
   }
 
   markAgentActive(agentId: string): void {
-    if (this.knownEndedAgentIds.delete(agentId)) {
+    const hadEnded = this.knownEndedAgentIds.delete(agentId);
+    const hadCached = this.resolvedAgentCache.delete(agentId);
+    if (hadEnded || hadCached) {
       this.invalidate();
     }
   }
@@ -189,10 +218,31 @@ export class SnapshotService {
     if (!forceRefresh && this.cached && nowMs - this.cached.completedAtMs < SNAPSHOT_CACHE_TTL_MS) {
       return this.cached;
     }
-    if (this.inflight && !forceRefresh) {
-      return this.inflight;
+    if (this.inflight) {
+      if (!forceRefresh) {
+        return this.inflight;
+      }
+      if (!this.pendingForceRefresh) {
+        const queued = this.inflight
+          .catch(() => undefined)
+          .then(() => this.startScan(paseo, true))
+          .finally(() => {
+            if (this.pendingForceRefresh === queued) {
+              this.pendingForceRefresh = null;
+            }
+          });
+        this.pendingForceRefresh = queued;
+      }
+      return this.pendingForceRefresh;
     }
 
+    return this.startScan(paseo, forceRefresh);
+  }
+
+  private startScan(
+    paseo: PluginHandlerContext["paseo"],
+    forceRefresh: boolean,
+  ): Promise<SnapshotBundle> {
     const promise = this.runScan(paseo, forceRefresh).finally(() => {
       if (this.inflight === promise) {
         this.inflight = null;
@@ -244,21 +294,40 @@ export class SnapshotService {
     const livePids = new Set<number>(observed.map((p) => p.pid));
     this.activityTracker.prune(livePids);
 
+    for (const pid of this.stableStartByPid.keys()) {
+      if (!livePids.has(pid)) {
+        this.stableStartByPid.delete(pid);
+      }
+    }
+    for (const proc of observed) {
+      const prevStart = this.stableStartByPid.get(proc.pid);
+      if (prevStart !== undefined && sameProcessIdentity(prevStart, proc.startedAtMs)) {
+        proc.startedAtMs = prevStart;
+      } else {
+        this.stableStartByPid.set(proc.pid, proc.startedAtMs);
+      }
+    }
+
     const attributed = attributeProcesses({
       observed,
       workspaces,
       agents,
       stickyByPid: this.stickyByPid,
       ignoreMatchers,
-      exemptMatchers,
     });
 
-    // Positively resolve any agentId present in process environments that wasn't in the paginated list.
+    // Positively resolve any agentId present in process environments that wasn't in the active list.
     const missingAgentIds = new Set<string>();
     for (const item of attributed) {
-      if (item.agentId && !agents.has(item.agentId) && !this.knownEndedAgentIds.has(item.agentId)) {
-        missingAgentIds.add(item.agentId);
+      if (!item.agentId || agents.has(item.agentId)) continue;
+      const cachedAgent = !forceRefresh ? this.resolvedAgentCache.get(item.agentId) : undefined;
+      if (cachedAgent && scanStartMs - cachedAgent.fetchedAtMs < AGENT_REFRESH_CACHE_TTL_MS) {
+        if (cachedAgent.meta) {
+          agents.set(item.agentId, cachedAgent.meta);
+        }
+        continue;
       }
+      missingAgentIds.add(item.agentId);
     }
     if (missingAgentIds.size > 0) {
       await Promise.all(
@@ -267,16 +336,29 @@ export class SnapshotService {
             const refreshed = await paseo.agents.ref(id).refresh();
             if (refreshed?.agent) {
               const a = refreshed.agent;
-              agents.set(a.id, {
+              const meta: AgentMeta = {
                 id: a.id,
                 workspaceId: a.workspaceId ?? null,
                 title: a.title || `Session ${a.id.slice(0, 8)}`,
                 status: a.status,
                 archivedAt: a.archivedAt ?? null,
+              };
+              agents.set(a.id, meta);
+              setBoundedResolvedAgent(this.resolvedAgentCache, id, {
+                meta,
+                fetchedAtMs: scanStartMs,
+              });
+            } else {
+              setBoundedResolvedAgent(this.resolvedAgentCache, id, {
+                meta: null,
+                fetchedAtMs: scanStartMs,
               });
             }
           } catch {
-            // Leave absent -> will be classified as `unknown`, never bulk-killed.
+            setBoundedResolvedAgent(this.resolvedAgentCache, id, {
+              meta: null,
+              fetchedAtMs: scanStartMs,
+            });
           }
         }),
       );
@@ -295,7 +377,7 @@ export class SnapshotService {
       const isFresh =
         !forceRefresh &&
         cached !== undefined &&
-        cached.startedAtMs === ref.startedAtMs &&
+        sameProcessIdentity(cached.startedAtMs, ref.startedAtMs) &&
         scanStartMs - cached.fetchedAtMs < DETAILS_CACHE_TTL_MS;
       if (!isFresh) {
         staleDetailRefs.push(ref);
@@ -319,7 +401,7 @@ export class SnapshotService {
     const extraDetailsByPid = new Map<number, ProcessExtraDetails>();
     for (const item of attributed) {
       const entry = this.detailsCache.get(item.proc.pid);
-      if (entry && entry.startedAtMs === item.proc.startedAtMs) {
+      if (entry && sameProcessIdentity(entry.startedAtMs, item.proc.startedAtMs)) {
         extraDetailsByPid.set(item.proc.pid, entry.details);
       }
     }
@@ -338,15 +420,14 @@ export class SnapshotService {
       if (details.listeningPorts.length === 0) continue;
       let cursor = ppidByPid.get(pid) ?? 0;
       for (let depth = 0; depth < 16 && cursor > 1; depth += 1) {
+        if (directAgentRootPids.has(cursor)) break;
         pidsWithListeningDescendant.add(cursor);
-        if (!directAgentRootPids.has(cursor)) {
-          let portSet = inheritedPortsByPid.get(cursor);
-          if (!portSet) {
-            portSet = new Set<string>();
-            inheritedPortsByPid.set(cursor, portSet);
-          }
-          for (const port of details.listeningPorts) portSet.add(port);
+        let portSet = inheritedPortsByPid.get(cursor);
+        if (!portSet) {
+          portSet = new Set<string>();
+          inheritedPortsByPid.set(cursor, portSet);
         }
+        for (const port of details.listeningPorts) portSet.add(port);
         const next = ppidByPid.get(cursor) ?? 0;
         if (next === cursor) break;
         cursor = next;
@@ -362,6 +443,7 @@ export class SnapshotService {
 
     let totalCpu = 0;
     let totalRssKb = 0;
+    let includedProcessCount = 0;
     let lingeringProcessCount = 0;
     let lingeringRssKb = 0;
     let staleProcessCount = 0;
@@ -434,10 +516,17 @@ export class SnapshotService {
         item.proc.displayCommand,
         effectivePorts,
       );
-      const isExempt = item.exempt || matchedExemptPattern !== null;
+      const isExempt = matchedExemptPattern !== null;
 
       const isConfirmedLingering =
         !isExempt && (item.agentId ? positivelyEndedAgent : positivelyArchivedWs);
+
+      const fallsToWorkspace =
+        !item.agentId ||
+        (!isConfirmedLingering && !isUnknownAgent && !(agent && !positivelyEndedAgent));
+      if (fallsToWorkspace && !isSharedFolder && (!ws || ws.archived) && isExempt) {
+        continue;
+      }
 
       const { cpuPercent, stale, staleLabel } = this.activityTracker.evaluate({
         proc: item.proc,
@@ -451,6 +540,7 @@ export class SnapshotService {
         staleIdleMinutes: currentSettings.staleIdleMinutes,
       });
 
+      includedProcessCount += 1;
       totalCpu += cpuPercent;
       totalRssKb += item.proc.rssKb;
       if (stale) staleProcessCount += 1;
@@ -615,7 +705,6 @@ export class SnapshotService {
       }
 
       if (!ws || ws.archived) {
-        if (item.exempt) continue;
         if (positivelyArchivedWs) {
           lingeringProcessCount += 1;
           lingeringRssKb += item.proc.rssKb;
@@ -744,7 +833,7 @@ export class SnapshotService {
         capabilities,
         totalCpuPercent: roundCpu(totalCpu),
         totalRssKb,
-        totalProcessCount: attributed.length,
+        totalProcessCount: includedProcessCount,
         lingeringProcessCount,
         lingeringRssKb,
         staleProcessCount,

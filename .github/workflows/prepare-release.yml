@@ -58,15 +58,21 @@ jobs:
 
           latest_ci=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch dev --limit 1 \
             --json headSha,status,conclusion,url -q '.[0] // empty')
-          if [ -n "$latest_ci" ]; then
-            ci_sha=$(jq -r .headSha <<<"$latest_ci")
-            ci_status=$(jq -r .status <<<"$latest_ci")
-            ci_conclusion=$(jq -r .conclusion <<<"$latest_ci")
-            ci_url=$(jq -r .url <<<"$latest_ci")
-            if [ "$ci_sha" = "$dev_sha" ] && { [ "$ci_status" != "completed" ] || [ "$ci_conclusion" != "success" ]; }; then
-              echo "::error::Latest CI run on dev HEAD ($dev_sha) is $ci_status/$ci_conclusion ($ci_url)."
-              exit 1
-            fi
+          if [ -z "$latest_ci" ]; then
+            echo "::error::No CI run found for dev HEAD ($dev_sha)."
+            exit 1
+          fi
+          ci_sha=$(jq -r .headSha <<<"$latest_ci")
+          ci_status=$(jq -r .status <<<"$latest_ci")
+          ci_conclusion=$(jq -r .conclusion <<<"$latest_ci")
+          ci_url=$(jq -r .url <<<"$latest_ci")
+          if [ "$ci_sha" != "$dev_sha" ]; then
+            echo "::error::Latest CI run ($ci_sha) does not match dev HEAD ($dev_sha)."
+            exit 1
+          fi
+          if [ "$ci_status" != "completed" ] || [ "$ci_conclusion" != "success" ]; then
+            echo "::error::Latest CI run on dev HEAD ($dev_sha) is $ci_status/$ci_conclusion ($ci_url)."
+            exit 1
           fi
 
           current_version=$(node -p "require('./package.json').version")
@@ -107,7 +113,9 @@ jobs:
 
           git add package.json
           git commit -m "Bump version to v$next_version"
-          git push --force-with-lease "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
+          remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          remote_branch_sha=$(git ls-remote "$remote_url" "refs/heads/$branch" | awk '{print $1}')
+          git push --force-with-lease="refs/heads/$branch:${remote_branch_sha}" "$remote_url" "HEAD:refs/heads/$branch"
 
           existing=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --base dev --state open --json url -q '.[0].url // empty')
           if [ -n "$existing" ]; then

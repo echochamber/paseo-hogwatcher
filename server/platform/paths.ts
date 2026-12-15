@@ -1,5 +1,8 @@
 import { realpath } from "node:fs/promises";
 import path from "node:path";
+import { tokenizeCommandLine } from "../../shared/format";
+
+export { tokenizeCommandLine };
 
 export function normalizePathForCompare(
   rawPath: string,
@@ -26,7 +29,9 @@ export function isInsideDir(
   }
   const rel = pathImpl.relative(normRoot, normCandidate);
   if (rel === "") return true;
-  if (rel.startsWith("..") || pathImpl.isAbsolute(rel)) return false;
+  if (rel === ".." || rel.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(rel)) {
+    return false;
+  }
   return true;
 }
 
@@ -82,36 +87,4 @@ export function summarizeCommandLine(executable: string, commandLine?: string): 
   const rest = tokens.slice(1, 3).join(" ");
   const combined = rest ? `${first} ${rest}` : first;
   return combined.length > 60 ? `${combined.slice(0, 59)}...` : combined;
-}
-
-/** Splits a command line preserving quoted paths (e.g. `"C:\Program Files\nodejs\node.exe"`). */
-export function tokenizeCommandLine(commandLine: string): string[] {
-  const tokens: string[] = [];
-  let current = "";
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < commandLine.length; i += 1) {
-    const ch = commandLine[i]!;
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += ch;
-  }
-  if (current.length > 0) tokens.push(current);
-  return tokens;
 }

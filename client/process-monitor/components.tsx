@@ -2,25 +2,73 @@ import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { AgentProcessGroup, ProcessItem } from "../../shared/process-monitor";
+import type { ProcessItem } from "../../shared/process-monitor";
+import { tabKindIcon } from "../../shared/process-monitor/scope";
 import { MONO_FONT } from "../ui/mono";
 
 export type ThemeColors = PluginSidebarItemProps["theme"]["colors"];
+export { tabKindIcon as tabIconName };
 
 export function pluralize(count: number, singular: string, plural: string): string {
   return `${count} ${count === 1 ? singular : plural}`;
-}
-
-export function tabIconName(kind: AgentProcessGroup["kind"]): string {
-  if (kind === "agent") return "Bot";
-  if (kind === "terminal") return "Terminal";
-  return "FolderOpen";
 }
 
 export function attributionLabel(source: ProcessItem["attribution"]): string {
   if (source === "env") return "Session environment";
   if (source === "ppid") return "Parent process tree";
   return "Workspace folder";
+}
+
+export function InfoTooltip({
+  tooltip,
+  placement = "below",
+  minWidth = 215,
+  maxWidth = 290,
+  colors,
+}: {
+  tooltip: string;
+  placement?: "below" | "above";
+  minWidth?: number;
+  maxWidth?: number;
+  colors: ThemeColors;
+}) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <View style={{ position: "relative", zIndex: open ? 40 : 1 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={tooltip}
+        onHoverIn={() => setOpen(true)}
+        onHoverOut={() => setOpen(false)}
+        onPress={() => setOpen((prev) => !prev)}
+        style={{ padding: 2 }}
+      >
+        <Icon name="Info" size={12} color={colors.foregroundMuted} />
+      </Pressable>
+      {open ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            ...(placement === "above" ? { bottom: 20 } : { top: 20 }),
+            left: 0,
+            minWidth,
+            maxWidth,
+            paddingHorizontal: 9,
+            paddingVertical: 6,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            zIndex: 50,
+          }}
+        >
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{tooltip}</Text>
+        </View>
+      ) : null}
+    </View>
+  );
 }
 
 export interface BreadcrumbItem {
@@ -32,10 +80,12 @@ export interface BreadcrumbItem {
 function BreadcrumbLeaf({
   crumb,
   isLast,
+  inProbe = false,
   colors,
 }: {
   crumb: BreadcrumbItem;
   isLast: boolean;
+  inProbe?: boolean;
   colors: ThemeColors;
 }) {
   const textColor =
@@ -45,7 +95,15 @@ function BreadcrumbLeaf({
         ? colors.foreground
         : colors.foregroundMuted;
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, minWidth: 0, flexShrink: 1 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        minWidth: 0,
+        ...(inProbe ? {} : { flexShrink: 1 }),
+      }}
+    >
       <Icon
         name={crumb.icon}
         size={12}
@@ -57,7 +115,7 @@ function BreadcrumbLeaf({
           color: textColor,
           fontSize: 12,
           fontWeight: isLast ? "600" : "500",
-          flexShrink: 1,
+          ...(inProbe ? {} : { flexShrink: 1 }),
         }}
       >
         {crumb.label}
@@ -93,7 +151,7 @@ export function HierarchyBreadcrumb({
         if (w > 0 && w !== containerWidth) setContainerWidth(w);
       }}
     >
-      {/* Hidden single-line probe to measure natural horizontal width before deciding whether to stack. */}
+      {/* Hidden unconstrained probe to measure natural single-line width before deciding whether to stack. */}
       <View
         pointerEvents="none"
         accessibilityElementsHidden
@@ -102,26 +160,33 @@ export function HierarchyBreadcrumb({
           position: "absolute",
           top: 0,
           left: 0,
-          opacity: 0,
+          width: 9999,
           flexDirection: "row",
-          flexWrap: "nowrap",
-          alignItems: "center",
-          gap: 6,
-        }}
-        onLayout={(e) => {
-          const w = Math.round(e.nativeEvent.layout.width);
-          if (w > 0 && w !== inlineWidth) setInlineWidth(w);
+          opacity: 0,
         }}
       >
-        {crumbs.map((crumb, idx) => (
-          <View
-            key={`probe-${crumb.label}-${idx}`}
-            style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}
-          >
-            {idx > 0 ? <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} /> : null}
-            <BreadcrumbLeaf crumb={crumb} isLast={idx === crumbs.length - 1} colors={colors} />
-          </View>
-        ))}
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "nowrap",
+            alignItems: "center",
+            gap: 6,
+          }}
+          onLayout={(e) => {
+            const w = Math.round(e.nativeEvent.layout.width);
+            if (w > 0 && w !== inlineWidth) setInlineWidth(w);
+          }}
+        >
+          {crumbs.map((crumb, idx) => (
+            <View
+              key={`probe-${crumb.label}-${idx}`}
+              style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}
+            >
+              {idx > 0 ? <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} /> : null}
+              <BreadcrumbLeaf crumb={crumb} isLast={idx === crumbs.length - 1} inProbe colors={colors} />
+            </View>
+          ))}
+        </View>
       </View>
 
       {shouldStack ? (
@@ -262,6 +327,7 @@ export function QuietIconButton({
 export function QuietButton({
   label,
   tone = "default",
+  size = "sm",
   disabled = false,
   hidden = false,
   colors,
@@ -269,17 +335,19 @@ export function QuietButton({
 }: {
   label: string;
   tone?: "default" | "danger";
+  size?: "sm" | "md";
   disabled?: boolean;
   hidden?: boolean;
   colors: ThemeColors;
   onPress?: () => void;
 }) {
   const isDanger = tone === "danger";
+  const isMedium = size === "md";
   const box = (pressed: boolean) => (
     <View
       style={{
-        paddingVertical: 4,
-        paddingHorizontal: 9,
+        paddingVertical: isMedium ? 5 : 4,
+        paddingHorizontal: isMedium ? 12 : 9,
         borderRadius: 6,
         borderWidth: 1,
         borderColor: isDanger ? colors.statusDanger : colors.border,
@@ -292,7 +360,7 @@ export function QuietButton({
         numberOfLines={1}
         style={{
           color: isDanger ? colors.statusDanger : colors.foreground,
-          fontSize: 11,
+          fontSize: isMedium ? 12 : 11,
           fontWeight: "600",
         }}
       >

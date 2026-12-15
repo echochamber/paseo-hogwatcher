@@ -1,11 +1,12 @@
 import { Icon, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   buildInspectProcessCommand,
   formatCpu,
   formatMemory,
   formatOutputAge,
+  normalizePortNumber,
 } from "../../shared/format";
 import type {
   AgentProcessGroup,
@@ -40,6 +41,119 @@ export interface ProcessHierarchy {
 
 export interface ProcessDetailTarget extends ProcessHierarchy {
   proc: ProcessItem;
+  unitPorts?: readonly string[];
+}
+
+function buildProcessCrumbs(target: ProcessHierarchy): BreadcrumbItem[] {
+  const crumbs: BreadcrumbItem[] = [];
+  if (target.isLingering) {
+    crumbs.push({ icon: "AlertTriangle", label: "Residual", tone: "warning" });
+  } else if (target.isUnknown) {
+    crumbs.push({ icon: "HelpCircle", label: "Unknown session" });
+  }
+  if (target.projectName) {
+    crumbs.push({ icon: "FolderGit2", label: target.projectName });
+  }
+  if (target.workspaceName) {
+    crumbs.push({ icon: "Layers", label: target.workspaceName });
+  }
+  if (target.sessionTitle && target.sessionTitle !== target.workspaceName) {
+    crumbs.push({ icon: tabIconName(target.sessionKind), label: target.sessionTitle });
+  }
+  return crumbs;
+}
+
+function CommandBox({
+  label,
+  text,
+  copied,
+  copyTooltip,
+  colors,
+  onCopy,
+  onCollapse,
+  trailingHeader,
+}: {
+  label: string;
+  text: string;
+  copied: boolean;
+  copyTooltip: string;
+  colors: ThemeColors;
+  onCopy: () => void;
+  onCollapse?: () => void;
+  trailingHeader?: ReactNode;
+}) {
+  const body = (
+    <Text
+      selectable
+      style={{
+        color: colors.foreground,
+        fontSize: 12,
+        fontFamily: MONO_FONT,
+      }}
+    >
+      {text}
+    </Text>
+  );
+
+  return (
+    <View
+      style={{
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        padding: 10,
+        gap: 6,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        {onCollapse ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Collapse commands"
+            onPress={onCollapse}
+            style={{ flex: 1 }}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+              {label}
+            </Text>
+          </Pressable>
+        ) : (
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+            {label}
+          </Text>
+        )}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <HoverIconButton
+            icon={copied ? "Check" : "Copy"}
+            tooltip={copyTooltip}
+            colors={colors}
+            onPress={onCopy}
+          />
+          {trailingHeader}
+        </View>
+      </View>
+      {onCollapse ? (
+        <Pressable
+          onPress={() => {
+            if (hasTextSelectionWeb()) return;
+            onCollapse();
+          }}
+        >
+          {body}
+        </Pressable>
+      ) : (
+        body
+      )}
+    </View>
+  );
 }
 
 export interface InvestigateConfirmTarget {
@@ -201,152 +315,38 @@ export function ProcessDetailsModal({
       <Modal.Content scrollable>
         {target ? (
           <View style={{ gap: 14 }}>
-            <HierarchyBreadcrumb
-              colors={colors}
-              crumbs={(() => {
-                const crumbs: BreadcrumbItem[] = [];
-                if (target.isLingering) {
-                  crumbs.push({
-                    icon: "AlertTriangle",
-                    label: "Residual",
-                    tone: "warning",
-                  });
-                } else if (target.isUnknown) {
-                  crumbs.push({ icon: "HelpCircle", label: "Unknown session" });
-                }
-                if (target.projectName) {
-                  crumbs.push({ icon: "FolderGit2", label: target.projectName });
-                }
-                if (target.workspaceName) {
-                  crumbs.push({ icon: "Layers", label: target.workspaceName });
-                }
-                if (target.sessionTitle && target.sessionTitle !== target.workspaceName) {
-                  crumbs.push({
-                    icon: tabIconName(target.sessionKind),
-                    label: target.sessionTitle,
-                  });
-                }
-                return crumbs;
-              })()}
-            />
+            <HierarchyBreadcrumb colors={colors} crumbs={buildProcessCrumbs(target)} />
 
             {commandExpanded ? (
               <View style={{ gap: 8 }}>
-                <View
-                  style={{
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: colors.surface1,
-                    padding: 10,
-                    gap: 6,
-                  }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
+                <CommandBox
+                  label="Command"
+                  text={fullCommand}
+                  copied={copiedKind === "command"}
+                  copyTooltip="Copy process command"
+                  colors={colors}
+                  onCopy={() => void handleCopy("command", fullCommand, "process command")}
+                  onCollapse={() => setCommandExpanded(false)}
+                  trailingHeader={
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Collapse commands"
                       onPress={() => setCommandExpanded(false)}
-                      style={{ flex: 1 }}
+                      style={{ padding: 2 }}
                     >
-                      <Text
-                        style={{
-                          color: colors.foregroundMuted,
-                          fontSize: 11,
-                          fontWeight: "600",
-                        }}
-                      >
-                        Command
-                      </Text>
+                      <Icon name="ChevronUp" size={14} color={colors.foregroundMuted} />
                     </Pressable>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      <HoverIconButton
-                        icon={copiedKind === "command" ? "Check" : "Copy"}
-                        tooltip="Copy process command"
-                        colors={colors}
-                        onPress={() => void handleCopy("command", fullCommand, "process command")}
-                      />
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Collapse commands"
-                        onPress={() => setCommandExpanded(false)}
-                        style={{ padding: 2 }}
-                      >
-                        <Icon name="ChevronUp" size={14} color={colors.foregroundMuted} />
-                      </Pressable>
-                    </View>
-                  </View>
-                  <Pressable
-                    onPress={() => {
-                      if (hasTextSelectionWeb()) return;
-                      setCommandExpanded(false);
-                    }}
-                  >
-                    <Text
-                      selectable
-                      style={{
-                        color: colors.foreground,
-                        fontSize: 12,
-                        fontFamily: MONO_FONT,
-                      }}
-                    >
-                      {fullCommand}
-                    </Text>
-                  </Pressable>
-                </View>
+                  }
+                />
 
-                <View
-                  style={{
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: colors.surface1,
-                    padding: 10,
-                    gap: 6,
-                  }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: colors.foregroundMuted,
-                        fontSize: 11,
-                        fontWeight: "600",
-                      }}
-                    >
-                      Inspect in terminal
-                    </Text>
-                    <HoverIconButton
-                      icon={copiedKind === "inspect" ? "Check" : "Copy"}
-                      tooltip="Copy terminal inspect command"
-                      colors={colors}
-                      onPress={() => void handleCopy("inspect", inspectCommand, "terminal command")}
-                    />
-                  </View>
-                  <Text
-                    selectable
-                    style={{
-                      color: colors.foreground,
-                      fontSize: 12,
-                      fontFamily: MONO_FONT,
-                    }}
-                  >
-                    {inspectCommand}
-                  </Text>
-                </View>
+                <CommandBox
+                  label="Inspect in terminal"
+                  text={inspectCommand}
+                  copied={copiedKind === "inspect"}
+                  copyTooltip="Copy terminal inspect command"
+                  colors={colors}
+                  onCopy={() => void handleCopy("inspect", inspectCommand, "terminal command")}
+                />
               </View>
             ) : (
               <View
@@ -430,7 +430,7 @@ export function ProcessDetailsModal({
               {capabilities?.ports !== false && target.proc.listeningPorts.length > 0 ? (
                 <DetailRow
                   label="Listening ports"
-                  value={target.proc.listeningPorts.map((p) => p.replace(/^:/, "")).join(", ")}
+                  value={target.proc.listeningPorts.map(normalizePortNumber).join(", ")}
                   mono
                   colors={colors}
                 />
@@ -809,13 +809,14 @@ export function WhitelistProcessModal({
   onConfirm: (pattern: string) => void;
   onOpenSettings: () => void;
 }) {
-  const choices = target ? buildWhitelistChoices(target.proc) : [];
-  const [selectedId, setSelectedId] = useState<string>("");
+  const choices = useMemo(
+    () => (target ? buildWhitelistChoices(target.proc, target.unitPorts) : []),
+    [target],
+  );
+  const targetKey = target ? `${target.proc.pid}:${target.proc.startedAtMs}` : "";
+  const [selection, setSelection] = useState<{ key: string; id: string } | null>(null);
 
-  useEffect(() => {
-    setSelectedId(choices[0]?.id ?? "");
-  }, [target?.proc.pid, target?.proc.startedAtMs]);
-
+  const selectedId = selection?.key === targetKey ? selection.id : (choices[0]?.id ?? "");
   const activeChoice = choices.find((c) => c.id === selectedId) ?? choices[0] ?? null;
 
   return (
@@ -827,7 +828,7 @@ export function WhitelistProcessModal({
         if (!nextOpen) onClose();
       }}
     >
-      <Modal.Content>
+      <Modal.Content scrollable>
         {target ? (
           savedPattern ? (
             <View style={{ gap: 14 }}>
@@ -905,7 +906,7 @@ export function WhitelistProcessModal({
                       key={choice.id}
                       accessibilityRole="radio"
                       accessibilityState={{ checked: selected }}
-                      onPress={() => setSelectedId(choice.id)}
+                      onPress={() => setSelection({ key: targetKey, id: choice.id })}
                     >
                       {({ pressed }) => (
                         <View
