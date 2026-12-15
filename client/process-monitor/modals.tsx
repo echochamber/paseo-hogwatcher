@@ -351,7 +351,7 @@ export function ProcessDetailsView({
 
       <HierarchyBreadcrumb colors={colors} crumbs={buildProcessCrumbs(target)} />
 
-      <View style={{ gap: 8 }}>
+      <View testID="hogwatcher-detail-commands" style={{ gap: 8 }}>
         <CommandBox
           label="Command"
           infoTooltip="Command that started this process."
@@ -411,25 +411,28 @@ export function ProcessDetailsView({
             colors={colors}
           />
         ) : null}
-        <DetailRow
-          label="Tracked via"
-          value={attributionLabel(target.proc.attribution)}
-          colors={colors}
-        />
-        {target.proc.detached ? (
-          <DetailRow label="Detached" value="Yes" tone="warning" colors={colors} />
-        ) : null}
-        {target.proc.matchedExemptPattern ? (
+        <View testID="hogwatcher-detail-attribution">
           <DetailRow
-            label="Allowlisted"
-            value={target.proc.matchedExemptPattern}
-            mono
+            label="Tracked via"
+            value={attributionLabel(target.proc.attribution)}
             colors={colors}
           />
-        ) : null}
+          {target.proc.detached ? (
+            <DetailRow label="Detached" value="Yes" tone="warning" colors={colors} />
+          ) : null}
+          {target.proc.matchedExemptPattern ? (
+            <DetailRow
+              label="Allowlisted"
+              value={target.proc.matchedExemptPattern}
+              mono
+              colors={colors}
+            />
+          ) : null}
+        </View>
       </View>
 
       <View
+        testID="hogwatcher-detail-actions"
         style={{
           flexDirection: "row",
           alignItems: "center",

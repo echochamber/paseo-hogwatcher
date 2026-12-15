@@ -565,7 +565,8 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
       >
         <Modal.Content scrollable>
           <View style={{ gap: 12 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{modalDescription}</Text>
+            <Text testID="hogwatcher-allowlist-syntax" style={{ color: colors.foregroundMuted, fontSize: 12 }}>{modalDescription}</Text>
+            <View testID="hogwatcher-allowlist-input">
             <TextInput
               multiline
               numberOfLines={8}
@@ -588,6 +589,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
                 textAlignVertical: "top",
               }}
             />
+            </View>
             <View
               style={{
                 flexDirection: "row",
