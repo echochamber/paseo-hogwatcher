@@ -236,7 +236,7 @@ describe("snapshot details caching", () => {
     assert.equal(snap.processByPid.get(77510)?.item.fullCommand, longCmd);
   });
 
-  it("groups cwd-only processes under project Shared folder when 2+ workspaces share a directory and exempts listener wrappers from idle", async () => {
+  it("excludes cwd-only external processes (no Shared folder group) and exempts listener wrappers from idle", async () => {
     const sharedBg = makeProc({
       pid: 9101,
       ppid: 1,
@@ -349,11 +349,9 @@ describe("snapshot details caching", () => {
     const wsA = snap.data.activeWorkspaces.find((w) => w.workspaceId === "wks_a");
     const sharedGroup = snap.data.activeWorkspaces.find((w) => w.workspaceId === "shared:acme-core");
     assert.ok(wsA);
-    assert.ok(sharedGroup);
+    assert.equal(sharedGroup, undefined);
     assert.equal(wsA.processCount, 2); // Only wrapper + serverChild, NOT sharedBg!
-    assert.equal(sharedGroup.workspaceName, "Shared folder");
-    assert.equal(sharedGroup.projectName, "acme-core");
-    assert.equal(sharedGroup.processCount, 1);
+    assert.equal(snap.processByPid.get(9101), undefined);
     assert.equal(snap.processByPid.get(9102)?.item.stale, false); // Wrapper exempted because child listens on :5185
   });
 });
@@ -417,7 +415,7 @@ describe("attribution & sticky tracking", () => {
     assert.equal(second[0]!.agentId, "agt_1");
   });
 
-  it("skips OS-managed services in cwd fallback while still attributing shell orphans and Paseo-env processes", () => {
+  it("excludes cwd-only external processes and OS-managed services while attributing Paseo-env processes", () => {
     const workspaces = new Map([
       [
         "wks_1",
@@ -470,8 +468,7 @@ describe("attribution & sticky tracking", () => {
     });
 
     const pids = attributed.map((a) => a.proc.pid).sort();
-    assert.deepEqual(pids, [7002, 7003]);
-    assert.equal(attributed.find((a) => a.proc.pid === 7002)!.attribution, "cwd");
+    assert.deepEqual(pids, [7003]);
     assert.equal(attributed.find((a) => a.proc.pid === 7003)!.attribution, "env");
   });
 });

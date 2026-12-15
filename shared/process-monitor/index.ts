@@ -103,13 +103,15 @@ export const processSnapshotSchema = z.object({
 });
 export type ProcessSnapshot = z.infer<typeof processSnapshotSchema>;
 
+export const DEFAULT_INVESTIGATOR_PROVIDER = "claude/claude-sonnet-5-5";
+
 export const hogwatcherSettings = defineSettings({
   id: "hogwatcher",
   scope: "host",
   version: 1,
   schema: z.object({
-    provider: z.string().default(""),
-    modeId: z.string().default(""),
+    provider: z.string().default(DEFAULT_INVESTIGATOR_PROVIDER),
+    modeId: z.string().default("auto"),
     thinkingOptionId: z.string().default("medium"),
     extraInstructions: z.string().default(""),
     ignorePatterns: z.string().default(""),

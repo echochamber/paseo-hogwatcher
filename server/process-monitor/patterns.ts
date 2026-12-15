@@ -1,4 +1,4 @@
-import { normalizePortNumber } from "../../shared/format";
+import { normalizePortNumber, setBoundedMapEntry } from "../../shared/format";
 
 export interface CommandMatcher {
   raw: string;
@@ -62,11 +62,7 @@ export function compileCommandPatterns(raw: string): readonly CommandMatcher[] {
     });
   }
 
-  if (compiledPatternCache.size >= PATTERN_CACHE_MAX) {
-    const oldest = compiledPatternCache.keys().next().value;
-    if (oldest !== undefined) compiledPatternCache.delete(oldest);
-  }
-  compiledPatternCache.set(raw, matchers);
+  setBoundedMapEntry(compiledPatternCache, raw, matchers, PATTERN_CACHE_MAX);
   return matchers;
 }
 

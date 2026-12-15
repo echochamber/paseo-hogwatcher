@@ -51,6 +51,9 @@ jobs:
       - name: Unit tests
         run: pnpm test
 
+      - name: Verify README.noslop.json
+        run: node scripts/verify-readme.mjs
+
       - name: Paseo plugin contract checks
         run: |
           set -euo pipefail

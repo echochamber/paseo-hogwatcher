@@ -4,6 +4,7 @@ import {
   Modal,
   SettingsAction,
   SettingsCard,
+  SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
@@ -12,7 +13,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { splitPatternLines } from "../../shared/format";
+import { providerPrefix, splitPatternLines } from "../../shared/format";
 import {
   DEFAULT_HOGWATCHER_SETTINGS,
   type HogwatcherSettingsValues,
@@ -20,7 +21,7 @@ import {
   hogwatcherSettings,
 } from "../../shared/process-monitor";
 import { MONO_FONT } from "../ui/mono";
-import { QuietButton } from "./components";
+import { QuietButton, type ThemeColors, pluralize } from "./components";
 import { useInvestigatorOptions } from "./use-snapshot";
 
 const IDLE_THRESHOLD_OPTIONS: readonly SelectOption[] = [
@@ -32,7 +33,7 @@ const IDLE_THRESHOLD_OPTIONS: readonly SelectOption[] = [
   { value: "0", label: "Off" },
 ];
 
-const BADGE_MEMORY_OPTIONS: readonly SelectOption[] = [
+export const BADGE_MEMORY_OPTIONS: readonly SelectOption[] = [
   { value: "0", label: "Always" },
   { value: "10", label: "10 MB+" },
   { value: "50", label: "50 MB+" },
@@ -42,7 +43,7 @@ const BADGE_MEMORY_OPTIONS: readonly SelectOption[] = [
   { value: "-1", label: "Off" },
 ];
 
-const BADGE_CPU_OPTIONS: readonly SelectOption[] = [
+export const BADGE_CPU_OPTIONS: readonly SelectOption[] = [
   { value: "0", label: "Always" },
   { value: "5", label: "5%+" },
   { value: "10", label: "10%+" },
@@ -63,22 +64,162 @@ const FALLBACK_THINKING_OPTIONS: readonly SelectOption[] = [
   { value: "high", label: "High" },
 ];
 
-function formatLineCount(count: number, emptyLabel = "No patterns"): string {
-  if (count === 0) return emptyLabel;
-  return count === 1 ? "1 line" : `${count} lines`;
+function formatCount(
+  count: number,
+  singular: string,
+  plural: string,
+  emptyLabel: string,
+): string {
+  return count === 0 ? emptyLabel : pluralize(count, singular, plural);
 }
 
 function formatInstructionsSummary(raw: string): string {
   const lines = splitPatternLines(raw);
   if (lines.length === 0) return "None";
-  if (lines.length > 1) return `${lines.length} lines`;
+  if (lines.length > 1) return pluralize(lines.length, "line", "lines");
   const single = lines[0]!;
   return single.length > 52 ? `${single.slice(0, 51)}...` : single;
 }
 
-function providerPrefix(spec: string): string {
-  const idx = spec.indexOf("/");
-  return idx === -1 ? spec : spec.slice(0, idx);
+type InvestigatorCatalog = NonNullable<ReturnType<typeof useInvestigatorOptions>["data"]>;
+
+function findModelEntry(catalog: InvestigatorCatalog, provider: string) {
+  if (provider) {
+    return catalog.options.find((o) => o.value === provider) ?? null;
+  }
+  if (catalog.autoModelLabel) {
+    return (
+      catalog.options.find((o) => o.label === catalog.autoModelLabel) ??
+      catalog.options[0] ??
+      null
+    );
+  }
+  return catalog.options[0] ?? null;
+}
+
+function resolveProviderOptions(
+  catalog: InvestigatorCatalog,
+  entry: ReturnType<typeof findModelEntry>,
+  provider: string,
+) {
+  const providerKey = entry?.provider ?? providerPrefix(provider);
+  const dynamicModes = providerKey ? catalog.modesByProvider[providerKey] : undefined;
+  const modes =
+    dynamicModes && dynamicModes.length > 0 ? dynamicModes : FALLBACK_MODE_OPTIONS;
+  const defaultModeLabel = providerKey ? catalog.defaultModeByProvider[providerKey] : undefined;
+  const dynamicThinking = entry?.thinkingOptions;
+  const thinking =
+    dynamicThinking && dynamicThinking.length > 0
+      ? dynamicThinking
+      : FALLBACK_THINKING_OPTIONS;
+  const defaultThinkingLabel = entry?.defaultThinkingLabel;
+  return { modes, defaultModeLabel, thinking, defaultThinkingLabel };
+}
+
+function SettingsValueActionRow({
+  label,
+  hint,
+  valueText,
+  disabled,
+  colors,
+  onPress,
+}: {
+  label: string;
+  hint: string;
+  valueText: string;
+  disabled: boolean;
+  colors: ThemeColors;
+  onPress: () => void;
+}) {
+  return (
+    <SettingsRow label={label} hint={hint}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.foregroundMuted,
+            fontSize: 12,
+            fontVariant: ["tabular-nums"],
+            maxWidth: 160,
+          }}
+        >
+          {valueText}
+        </Text>
+        <QuietButton
+          label="Edit"
+          size="md"
+          disabled={disabled}
+          colors={colors}
+          onPress={onPress}
+        />
+      </View>
+    </SettingsRow>
+  );
+}
+
+export function BadgeThresholdSelects({
+  values,
+  disabled,
+  showHints = true,
+  dividerColor,
+  onChange,
+}: {
+  values: Pick<
+    HogwatcherSettingsValues,
+    "workspaceBadgeMinMemoryMb" | "workspaceBadgeMinCpuPercent"
+  >;
+  disabled: boolean;
+  showHints?: boolean;
+  dividerColor?: string;
+  onChange: (
+    patch: Partial<
+      Pick<
+        HogwatcherSettingsValues,
+        "workspaceBadgeMinMemoryMb" | "workspaceBadgeMinCpuPercent"
+      >
+    >,
+  ) => void;
+}) {
+  return (
+    <>
+      <SettingsSelect
+        label="RAM threshold"
+        hint={showHints ? "Minimum RAM before showing a workspace badge." : undefined}
+        value={String(values.workspaceBadgeMinMemoryMb)}
+        options={BADGE_MEMORY_OPTIONS}
+        disabled={disabled}
+        onValueChange={(next) => {
+          const n = Number(next);
+          onChange({
+            workspaceBadgeMinMemoryMb: Number.isFinite(n)
+              ? n
+              : DEFAULT_HOGWATCHER_SETTINGS.workspaceBadgeMinMemoryMb,
+          });
+        }}
+      />
+      <View
+        style={
+          dividerColor ? { borderTopWidth: 1, borderTopColor: dividerColor } : undefined
+        }
+      >
+        <SettingsSelect
+          label="CPU threshold"
+          hint={showHints ? "Minimum CPU before showing a workspace badge." : undefined}
+          value={String(values.workspaceBadgeMinCpuPercent)}
+          options={BADGE_CPU_OPTIONS}
+          disabled={disabled}
+          onValueChange={(next) => {
+            const n = Number(next);
+            onChange({
+              workspaceBadgeMinCpuPercent: Number.isFinite(n)
+                ? n
+                : DEFAULT_HOGWATCHER_SETTINGS.workspaceBadgeMinCpuPercent,
+            });
+          }}
+        />
+      </View>
+    </>
+  );
 }
 
 type ModalEditorField = "allowStalePatterns" | "ignorePatterns" | "extraInstructions";
@@ -145,19 +286,10 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const catalog = optionsQuery.data ?? EMPTY_INVESTIGATOR_CATALOG;
 
-  const effectiveModelEntry = useMemo(() => {
-    if (values.provider) {
-      return catalog.options.find((o) => o.value === values.provider) ?? null;
-    }
-    if (catalog.autoModelLabel) {
-      return (
-        catalog.options.find((o) => o.label === catalog.autoModelLabel) ??
-        catalog.options[0] ??
-        null
-      );
-    }
-    return catalog.options[0] ?? null;
-  }, [catalog.options, catalog.autoModelLabel, values.provider]);
+  const effectiveModelEntry = useMemo(
+    () => findModelEntry(catalog, values.provider),
+    [catalog, values.provider],
+  );
 
   const modelOptions = useMemo<SelectOption[]>(() => {
     const autoLabel = catalog.autoModelLabel ? `Auto (${catalog.autoModelLabel})` : "Auto";
@@ -171,37 +303,32 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
     return base;
   }, [catalog.options, catalog.autoModelLabel, values.provider]);
 
+  const resolvedOptions = useMemo(
+    () => resolveProviderOptions(catalog, effectiveModelEntry, values.provider),
+    [catalog, effectiveModelEntry, values.provider],
+  );
+
   const modeOptions = useMemo<SelectOption[]>(() => {
-    const providerKey = effectiveModelEntry?.provider ?? providerPrefix(values.provider);
-    const dynamicModes = providerKey ? catalog.modesByProvider[providerKey] : undefined;
-    const defaultModeLabel = providerKey ? catalog.defaultModeByProvider[providerKey] : undefined;
-    const list = dynamicModes && dynamicModes.length > 0 ? dynamicModes : FALLBACK_MODE_OPTIONS;
-    const defaultLabel = defaultModeLabel ? `Default (${defaultModeLabel})` : "Default";
-    const base: SelectOption[] = [{ value: "", label: defaultLabel }, ...list];
+    const defaultLabel = resolvedOptions.defaultModeLabel
+      ? `Default (${resolvedOptions.defaultModeLabel})`
+      : "Default";
+    const base: SelectOption[] = [{ value: "", label: defaultLabel }, ...resolvedOptions.modes];
     if (values.modeId && !base.some((o) => o.value === values.modeId)) {
       base.push({ value: values.modeId, label: values.modeId });
     }
     return base;
-  }, [
-    catalog.modesByProvider,
-    catalog.defaultModeByProvider,
-    effectiveModelEntry,
-    values.provider,
-    values.modeId,
-  ]);
+  }, [resolvedOptions.modes, resolvedOptions.defaultModeLabel, values.modeId]);
 
   const thinkingOptions = useMemo<SelectOption[]>(() => {
-    const dynamicThinking = effectiveModelEntry?.thinkingOptions;
-    const defaultThinkingLabel = effectiveModelEntry?.defaultThinkingLabel;
-    const list =
-      dynamicThinking && dynamicThinking.length > 0 ? dynamicThinking : FALLBACK_THINKING_OPTIONS;
-    const defaultLabel = defaultThinkingLabel ? `Default (${defaultThinkingLabel})` : "Default";
-    const base: SelectOption[] = [{ value: "", label: defaultLabel }, ...list];
+    const defaultLabel = resolvedOptions.defaultThinkingLabel
+      ? `Default (${resolvedOptions.defaultThinkingLabel})`
+      : "Default";
+    const base: SelectOption[] = [{ value: "", label: defaultLabel }, ...resolvedOptions.thinking];
     if (values.thinkingOptionId && !base.some((o) => o.value === values.thinkingOptionId)) {
       base.push({ value: values.thinkingOptionId, label: values.thinkingOptionId });
     }
     return base;
-  }, [effectiveModelEntry, values.thinkingOptionId]);
+  }, [resolvedOptions.thinking, resolvedOptions.defaultThinkingLabel, values.thinkingOptionId]);
 
   if (settings.status === "loading" || (optionsQuery.isLoading && !optionsQuery.data)) {
     return (
@@ -270,22 +397,12 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
   }
 
   function handleModelChange(next: string) {
-    const nextEntry = next
-      ? catalog.options.find((o) => o.value === next) ?? null
-      : catalog.autoModelLabel
-        ? catalog.options.find((o) => o.label === catalog.autoModelLabel) ??
-          catalog.options[0] ??
-          null
-        : catalog.options[0] ?? null;
-    const nextProviderKey = nextEntry?.provider ?? providerPrefix(next);
-    const validModes =
-      nextProviderKey && catalog.modesByProvider[nextProviderKey]?.length
-        ? catalog.modesByProvider[nextProviderKey]!
-        : FALLBACK_MODE_OPTIONS;
-    const validThinking =
-      nextEntry?.thinkingOptions && nextEntry.thinkingOptions.length > 0
-        ? nextEntry.thinkingOptions
-        : FALLBACK_THINKING_OPTIONS;
+    const nextEntry = findModelEntry(catalog, next);
+    const { modes: validModes, thinking: validThinking } = resolveProviderOptions(
+      catalog,
+      nextEntry,
+      next,
+    );
 
     const patch: Partial<HogwatcherSettingsValues> = { provider: next };
     if (values.modeId && !validModes.some((m) => m.value === values.modeId)) {
@@ -302,23 +419,41 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
     editingField === "allowStalePatterns" || editingField === "ignorePatterns";
   const modalTitle =
     editingField === "allowStalePatterns"
-      ? "Never flag as idle or residual"
+      ? "Allowlisted processes"
       : editingField === "ignorePatterns"
-        ? "Hide matching processes"
+        ? "Hidden processes"
         : "Extra instructions";
   const modalDescription = isPatternModal
-    ? "One substring or /regex/ per line. Optional port:<n> qualifier (e.g. my-app port:4317)."
-    : "Appended to the prompt whenever you start an investigator agent.";
+    ? "One substring or /regex/ per line. Optional port:<n> (e.g. my-app port:4317)."
+    : "Appended to the prompt whenever you click Explain on a process.";
   const modalPlaceholder = isPatternModal
     ? "my-dev-server port:3000\ncloud_sql_proxy"
     : "Check if any open PR or local dev server relies on this process.";
 
   return (
     <View style={{ gap: 20 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "flex-end",
+        }}
+      >
+        <QuietButton
+          label="Reset defaults"
+          tone="danger"
+          size="md"
+          disabled={settings.saving}
+          colors={colors}
+          onPress={() => setConfirmResetOpen(true)}
+        />
+      </View>
+
       <SettingsSection title="Monitoring">
         <SettingsCard>
           <SettingsSelect
             label="Idle threshold"
+            hint="Flag quiet processes after this long without CPU activity."
             value={String(values.staleIdleMinutes)}
             options={IDLE_THRESHOLD_OPTIONS}
             disabled={settings.saving}
@@ -327,54 +462,49 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
               void savePatch({ staleIdleMinutes: Number.isFinite(n) ? n : 60 });
             }}
           />
-          <SettingsAction
-            label="Never flag as idle or residual"
-            hint={`${formatLineCount(splitPatternLines(values.allowStalePatterns).length)} · Kept visible for CPU and memory, never flagged or bulk-stopped.`}
-            actionLabel="Edit"
+          <SettingsValueActionRow
+            label="Allowlisted processes"
+            hint="Stay visible in totals, skipped by warnings and bulk stop."
+            valueText={formatCount(
+              splitPatternLines(values.allowStalePatterns).length,
+              "rule",
+              "rules",
+              "None",
+            )}
             disabled={settings.saving}
+            colors={colors}
             onPress={() => openModalEditor("allowStalePatterns")}
           />
-          <SettingsAction
-            label="Hide completely"
-            hint={`${formatLineCount(splitPatternLines(values.ignorePatterns).length)} · Excluded from lists, totals, and workspace badges.`}
-            actionLabel="Edit"
+          <SettingsValueActionRow
+            label="Hidden processes"
+            hint="Omitted from lists, totals, and sidebar badges."
+            valueText={formatCount(
+              splitPatternLines(values.ignorePatterns).length,
+              "rule",
+              "rules",
+              "None",
+            )}
             disabled={settings.saving}
+            colors={colors}
             onPress={() => openModalEditor("ignorePatterns")}
           />
           <SettingsSwitch
             label="Show usage on workspace rows"
-            hint="Lingering warnings stay visible. Visibility updates every 3 minutes to keep sidebar height stable."
+            hint="Show CPU and RAM badges in the sidebar; lingering warnings stay visible."
             value={values.showWorkspaceMemoryBadge}
             disabled={settings.saving}
             onValueChange={(next) => void savePatch({ showWorkspaceMemoryBadge: next })}
           />
           {values.showWorkspaceMemoryBadge ? (
-            <>
-              <SettingsSelect
-                label="Memory threshold"
-                value={String(values.workspaceBadgeMinMemoryMb)}
-                options={BADGE_MEMORY_OPTIONS}
-                disabled={settings.saving}
-                onValueChange={(next) => {
-                  const n = Number(next);
-                  void savePatch({ workspaceBadgeMinMemoryMb: Number.isFinite(n) ? n : 50 });
-                }}
-              />
-              <SettingsSelect
-                label="CPU threshold"
-                value={String(values.workspaceBadgeMinCpuPercent)}
-                options={BADGE_CPU_OPTIONS}
-                disabled={settings.saving}
-                onValueChange={(next) => {
-                  const n = Number(next);
-                  void savePatch({ workspaceBadgeMinCpuPercent: Number.isFinite(n) ? n : 10 });
-                }}
-              />
-            </>
+            <BadgeThresholdSelects
+              values={values}
+              disabled={settings.saving}
+              onChange={(patch) => void savePatch(patch)}
+            />
           ) : null}
           <SettingsSwitch
             label="Expose process tool to agents"
-            hint="Adds hogwatcher_processes to interactive agents for read-only, workspace-scoped lookup."
+            hint="Let agents read CPU, RAM, and lingering processes for their workspace."
             value={values.enableAgentTool}
             disabled={settings.saving}
             onValueChange={(next) => void savePatch({ enableAgentTool: next })}
@@ -382,10 +512,11 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Investigator agent">
+      <SettingsSection title="Explain agent">
         <SettingsCard>
           <SettingsSelect
             label="Model"
+            hint="Model used when you click Explain on a process."
             value={values.provider}
             options={modelOptions}
             disabled={settings.saving}
@@ -393,6 +524,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
           />
           <SettingsSelect
             label="Mode"
+            hint="Permission mode for the Explain session."
             value={values.modeId}
             options={modeOptions}
             disabled={settings.saving}
@@ -400,47 +532,22 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
           />
           <SettingsSelect
             label="Thinking"
+            hint="Reasoning effort for process explanations."
             value={values.thinkingOptionId}
             options={thinkingOptions}
             disabled={settings.saving}
             onValueChange={(next) => void savePatch({ thinkingOptionId: next })}
           />
-          <SettingsAction
+          <SettingsValueActionRow
             label="Extra instructions"
-            hint={formatInstructionsSummary(values.extraInstructions)}
-            actionLabel="Edit"
+            hint="Appended to the Explain agent prompt."
+            valueText={formatInstructionsSummary(values.extraInstructions)}
             disabled={settings.saving}
+            colors={colors}
             onPress={() => openModalEditor("extraInstructions")}
           />
         </SettingsCard>
       </SettingsSection>
-
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "flex-start",
-          paddingHorizontal: 4,
-        }}
-      >
-        <Pressable
-          accessibilityRole="button"
-          disabled={settings.saving}
-          onPress={() => setConfirmResetOpen(true)}
-        >
-          {({ pressed }) => (
-            <Text
-              style={{
-                color: colors.foregroundMuted,
-                fontSize: 12,
-                opacity: settings.saving ? 0.45 : pressed ? 0.7 : 1,
-              }}
-            >
-              Reset defaults
-            </Text>
-          )}
-        </Pressable>
-      </View>
 
       <Modal
         title={modalTitle}
@@ -491,8 +598,8 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
             >
               <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
                 {isPatternModal
-                  ? formatLineCount(splitPatternLines(modalDraft).length)
-                  : formatLineCount(splitPatternLines(modalDraft).length, "Empty")}
+                  ? formatCount(splitPatternLines(modalDraft).length, "rule", "rules", "No rules")
+                  : formatCount(splitPatternLines(modalDraft).length, "line", "lines", "Empty")}
               </Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <QuietButton
@@ -524,7 +631,7 @@ export function HogwatcherSettingsScreen({ theme }: PluginSurfaceProps) {
         <Modal.Content scrollable>
           <View style={{ gap: 14 }}>
             <Text style={{ color: colors.foreground, fontSize: 13 }}>
-              Restores Hogwatcher settings and custom pattern lists to defaults.
+              Resets Hogwatcher settings and custom rules to defaults. This cannot be undone.
             </Text>
             <View
               style={{

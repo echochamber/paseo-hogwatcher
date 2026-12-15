@@ -1,6 +1,7 @@
-import { compareByMetric, roundCpu } from "../format";
+import { type SortMode, compareByMetric, roundCpu } from "../format";
 import type {
   AgentProcessGroup,
+  ProcessItem,
   ProcessSnapshot,
   WorkspaceProcessGroup,
 } from "./index";
@@ -47,8 +48,118 @@ export interface ProjectWorkspaceGroup {
   cpuPercent: number;
 }
 
-function matchesSession(group: AgentProcessGroup, sessionId: string): boolean {
+export function matchesSession(group: AgentProcessGroup, sessionId: string): boolean {
   return group.id === sessionId || group.agentId === sessionId;
+}
+
+function isSubsequence(needle: string, haystack: string): boolean {
+  if (needle.length === 0) return true;
+  let ni = 0;
+  for (let hi = 0; hi < haystack.length && ni < needle.length; hi += 1) {
+    if (haystack.charCodeAt(hi) === needle.charCodeAt(ni)) {
+      ni += 1;
+    }
+  }
+  return ni === needle.length;
+}
+
+export function filterScopeOptions(
+  options: readonly ScopeOptionItem[],
+  query: string,
+): ScopeOptionItem[] {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) return [...options];
+
+  let currentProject = "";
+  let currentWorkspace = "";
+  const matched: ScopeOptionItem[] = [];
+
+  for (const option of options) {
+    if (option.indent === 0) {
+      currentProject = option.scope.kind === "project" ? option.label : "";
+      currentWorkspace = "";
+    } else if (option.indent === 1) {
+      currentWorkspace = option.label;
+    }
+
+    const searchable = [
+      option.indent > 0 ? currentProject : "",
+      option.indent > 1 ? currentWorkspace : "",
+      option.label,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+    if (tokens.every((token) => isSubsequence(token, searchable))) {
+      matched.push(option);
+    }
+  }
+
+  return matched;
+}
+
+export function sessionMaxElapsedSeconds(session: AgentProcessGroup): number {
+  let max = 0;
+  for (const proc of session.processes) {
+    if (proc.elapsedSeconds > max) max = proc.elapsedSeconds;
+  }
+  return max;
+}
+
+export function workspaceMaxElapsedSeconds(ws: WorkspaceProcessGroup): number {
+  let max = 0;
+  for (const tab of ws.tabs) {
+    const tabMax = sessionMaxElapsedSeconds(tab);
+    if (tabMax > max) max = tabMax;
+  }
+  return max;
+}
+
+export function sortAgentGroups(
+  groups: readonly AgentProcessGroup[],
+  sortMode: SortMode,
+): AgentProcessGroup[] {
+  const cmp = compareByMetric(sortMode);
+  return [...groups]
+    .map((session) => ({ ...session, processes: [...session.processes].sort(cmp) }))
+    .sort((a, b) =>
+      cmp(
+        { rssKb: a.rssKb, cpuPercent: a.cpuPercent, elapsedSeconds: sessionMaxElapsedSeconds(a) },
+        { rssKb: b.rssKb, cpuPercent: b.cpuPercent, elapsedSeconds: sessionMaxElapsedSeconds(b) },
+      ),
+    );
+}
+
+export function collectBulkResidualProcesses(
+  sessions: readonly AgentProcessGroup[],
+): ProcessItem[] {
+  const list: ProcessItem[] = [];
+  for (const session of sessions) {
+    if (session.unknown) continue;
+    for (const proc of session.processes) {
+      if (proc.bulkStoppable) list.push(proc);
+    }
+  }
+  return list;
+}
+
+export function collectBulkIdleProcesses(
+  workspaces: readonly WorkspaceProcessGroup[],
+): ProcessItem[] {
+  const list: ProcessItem[] = [];
+  for (const ws of workspaces) {
+    for (const tab of ws.tabs) {
+      for (const proc of tab.processes) {
+        if (proc.stale && proc.bulkStoppable) list.push(proc);
+      }
+    }
+  }
+  return list;
 }
 
 export function tabKindIcon(kind: AgentProcessGroup["kind"]): "Bot" | "Terminal" | "FolderOpen" {
@@ -59,7 +170,7 @@ export function tabKindIcon(kind: AgentProcessGroup["kind"]): "Bot" | "Terminal"
 
 export function groupWorkspacesByProject(
   workspaces: readonly WorkspaceProcessGroup[],
-  sortMode: "memory" | "cpu" = "memory",
+  sortMode: SortMode = "memory",
 ): ProjectWorkspaceGroup[] {
   const cmp = compareByMetric(sortMode);
   const byProject = new Map<string, ProjectWorkspaceGroup>();
@@ -81,9 +192,31 @@ export function groupWorkspacesByProject(
     group.cpuPercent = roundCpu(group.cpuPercent + ws.cpuPercent);
   }
 
+  const projectMaxElapsed = (g: ProjectWorkspaceGroup) => {
+    let max = 0;
+    for (const ws of g.workspaces) {
+      const m = workspaceMaxElapsedSeconds(ws);
+      if (m > max) max = m;
+    }
+    return max;
+  };
+
   return [...byProject.values()]
-    .map((group) => ({ ...group, workspaces: [...group.workspaces].sort(cmp) }))
-    .sort(cmp);
+    .map((group) => ({
+      ...group,
+      workspaces: [...group.workspaces].sort((a, b) =>
+        cmp(
+          { rssKb: a.rssKb, cpuPercent: a.cpuPercent, elapsedSeconds: workspaceMaxElapsedSeconds(a) },
+          { rssKb: b.rssKb, cpuPercent: b.cpuPercent, elapsedSeconds: workspaceMaxElapsedSeconds(b) },
+        ),
+      ),
+    }))
+    .sort((a, b) =>
+      cmp(
+        { rssKb: a.rssKb, cpuPercent: a.cpuPercent, elapsedSeconds: projectMaxElapsed(a) },
+        { rssKb: b.rssKb, cpuPercent: b.cpuPercent, elapsedSeconds: projectMaxElapsed(b) },
+      ),
+    );
 }
 
 export function isSameScope(a: ProcessScope, b: ProcessScope): boolean {
