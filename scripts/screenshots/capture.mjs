@@ -160,8 +160,8 @@ const SCENES = [
     width: 846,
     height: 500,
   },
-  { scene: "sidebar", file: "screenshot-sidebar-en.png", width: 280, height: 185 },
-  { scene: "sidebar-annotated", file: "screenshot-sidebar-annotated-en.png", width: 606, height: 225 },
+  { scene: "sidebar", file: "screenshot-sidebar-en.png", width: 280, height: 228 },
+  { scene: "sidebar-annotated", file: "screenshot-sidebar-annotated-en.png", width: 606, height: 268 },
 ];
 
 try {
