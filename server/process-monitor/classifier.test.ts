@@ -4,9 +4,12 @@ import type { ProcessInspector, ObservedProcess } from "../platform/types";
 import {
   attributeProcesses,
   isIgnoredSystemCommand,
+  matchWorkspaceByCwd,
   type StickyAttributionRecord,
 } from "./attribution";
+import { createHogwatcherAgentTool } from "./agent-tool";
 import { isInteractiveShell, isManagedToolServer, ProcessActivityTracker } from "./idle";
+import { spawnInvestigatorAgent } from "./investigate";
 import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 import { SnapshotService, type SnapshotBundle } from "./snapshot";
 import { executeStop } from "./stop";
@@ -41,11 +44,11 @@ function makeProc(overrides: Partial<ObservedProcess> = {}): ObservedProcess {
 
 describe("pattern matching", () => {
   it("splits strictly on newlines and strips stateful g/y regex flags", () => {
-    const matchers = compileCommandPatterns("/secret-lease\\s+_serve/gi\n/foo{1,3}/y");
+    const matchers = compileCommandPatterns("/agent-helper\\s+_serve/gi\n/foo{1,3}/y");
     assert.equal(matchers.length, 2);
     // Must match consistently on every consecutive call (no lastIndex alternation).
     for (let i = 0; i < 4; i += 1) {
-      assert.equal(matchesAnyPattern(matchers, "python3 secret-lease _serve", "python3"), true);
+      assert.equal(matchesAnyPattern(matchers, "python3 agent-helper _serve", "python3"), true);
       assert.equal(matchesAnyPattern(matchers, "foo", "foo"), true);
     }
   });
@@ -149,12 +152,12 @@ describe("snapshot details caching", () => {
 
   it("heals knownEndedAgentIds when a previously closed agent reopens as running and exposes fullCommand", async () => {
     const longCmd =
-      "/opt/homebrew/bin/node /Users/dev/.claude/plugins/marketplaces/manabot/dist/server/index.js --stdio --verbose";
+      "/opt/homebrew/bin/node /Users/dev/.claude/plugins/marketplaces/example-mcp/dist/server/index.js --stdio --verbose";
     const proc = makeProc({
       pid: 77510,
       ppid: 58469,
       commandLine: longCmd,
-      displayCommand: "node /Users/dev/.claude/plugins/marketplaces/manabot/dist/...",
+      displayCommand: "node /Users/dev/.claude/plugins/marketplaces/example-mcp/dist/...",
       paseoEnv: { agentId: "agt_reopened", workspaceId: "wks_1" },
     });
     const inspector: ProcessInspector = {
@@ -300,14 +303,14 @@ describe("snapshot details caching", () => {
               {
                 id: "wks_a",
                 name: "Workspace A",
-                projectDisplayName: "conflux-core",
+                projectDisplayName: "acme-core",
                 workspaceDirectory: "/tmp/shared-repo",
                 archivingAt: null,
               },
               {
                 id: "wks_b",
                 name: "Workspace B",
-                projectDisplayName: "conflux-core",
+                projectDisplayName: "acme-core",
                 workspaceDirectory: "/tmp/shared-repo",
                 archivingAt: null,
               },
@@ -344,12 +347,12 @@ describe("snapshot details caching", () => {
 
     const snap = await service.getSnapshot(fakePaseo, true);
     const wsA = snap.data.activeWorkspaces.find((w) => w.workspaceId === "wks_a");
-    const sharedGroup = snap.data.activeWorkspaces.find((w) => w.workspaceId === "shared:conflux-core");
+    const sharedGroup = snap.data.activeWorkspaces.find((w) => w.workspaceId === "shared:acme-core");
     assert.ok(wsA);
     assert.ok(sharedGroup);
     assert.equal(wsA.processCount, 2); // Only wrapper + serverChild, NOT sharedBg!
     assert.equal(sharedGroup.workspaceName, "Shared folder");
-    assert.equal(sharedGroup.projectName, "conflux-core");
+    assert.equal(sharedGroup.projectName, "acme-core");
     assert.equal(sharedGroup.processCount, 1);
     assert.equal(snap.processByPid.get(9102)?.item.stale, false); // Wrapper exempted because child listens on :5185
   });
@@ -394,7 +397,6 @@ describe("attribution & sticky tracking", () => {
       agents,
       stickyByPid: sticky,
       ignoreMatchers: [],
-      exemptMatchers: compileCommandPatterns("tmux"),
       platform: "darwin",
     });
     assert.equal(first.length, 2);
@@ -409,7 +411,6 @@ describe("attribution & sticky tracking", () => {
       agents,
       stickyByPid: sticky,
       ignoreMatchers: [],
-      exemptMatchers: [],
       platform: "darwin",
     });
     assert.equal(second.length, 1);
@@ -465,7 +466,6 @@ describe("attribution & sticky tracking", () => {
       agents: new Map(),
       stickyByPid: new Map(),
       ignoreMatchers: [],
-      exemptMatchers: [],
       platform: "darwin",
     });
 
@@ -905,7 +905,7 @@ describe("idle false-positive guards and system command filters", () => {
     assert.equal(shellEval.stale, false);
 
     assert.equal(
-      isManagedToolServer("node /Users/dev/.claude/plugins/marketplaces/manabot/dist/index.js"),
+      isManagedToolServer("node /Users/dev/.claude/plugins/marketplaces/example-mcp/dist/index.js"),
       true,
     );
     const liveMcpEval = tracker.evaluate({
@@ -914,7 +914,7 @@ describe("idle false-positive guards and system command filters", () => {
         ppid: 11453,
         orphaned: false,
         executable: "node",
-        commandLine: "node /Users/dev/.claude/plugins/marketplaces/manabot/dist/index.js",
+        commandLine: "node /Users/dev/.claude/plugins/marketplaces/example-mcp/dist/index.js",
         elapsedSeconds: 25_000,
         cpuTimeMs: 100,
       }),
@@ -934,7 +934,7 @@ describe("idle false-positive guards and system command filters", () => {
         ppid: 1,
         orphaned: true,
         executable: "node",
-        commandLine: "node /Users/dev/.claude/plugins/marketplaces/manabot/dist/index.js",
+        commandLine: "node /Users/dev/.claude/plugins/marketplaces/example-mcp/dist/index.js",
         elapsedSeconds: 25_000,
         cpuTimeMs: 100,
       }),
@@ -953,21 +953,21 @@ describe("idle false-positive guards and system command filters", () => {
 describe("port-qualified patterns, process-tree units, and whitelist choices", () => {
   it("matches command + port:<n> rules and returns the matched rule string", () => {
     const matchers = compileCommandPatterns(
-      "conflux-core-review-server/server/cli.mjs port:4317\nport:9999\n/vite/i port:57753",
+      "acme-review-server/server/cli.mjs port:4317\nport:9999\n/vite/i port:57753",
     );
     assert.equal(
       findMatchingPattern(
         matchers,
-        "node /Users/dev/Code/conflux-core-review-server/server/cli.mjs serve",
+        "node /Users/dev/Code/acme-review-server/server/cli.mjs serve",
         "node cli.mjs",
         [":4317"],
       ),
-      "conflux-core-review-server/server/cli.mjs port:4317",
+      "acme-review-server/server/cli.mjs port:4317",
     );
     assert.equal(
       findMatchingPattern(
         matchers,
-        "node /Users/dev/Code/conflux-core-review-server/server/cli.mjs serve",
+        "node /Users/dev/Code/acme-review-server/server/cli.mjs serve",
         "node cli.mjs",
         [":4318"],
       ),
@@ -1065,9 +1065,9 @@ describe("port-qualified patterns, process-tree units, and whitelist choices", (
       stateFlag: null,
       listeningPorts: [":4317"],
       lastOutputAgoSeconds: null,
-      command: "node /Users/jschein/Code/conflux-core-review-server/server/cli.mjs",
+      command: "node /Users/dev/Code/acme-review-server/server/cli.mjs",
       fullCommand:
-        "/Users/jschein/.local/share/fnm/node /Users/jschein/Code/conflux-core-review-server/server/cli.mjs serve --multi-space",
+        "/Users/dev/.local/share/fnm/node /Users/dev/Code/acme-review-server/server/cli.mjs serve --multi-space",
       attribution: "env",
       detached: false,
       stale: false,
@@ -1077,10 +1077,10 @@ describe("port-qualified patterns, process-tree units, and whitelist choices", (
     assert.equal(choicesWithPort.length, 3);
     assert.equal(
       choicesWithPort[0]!.pattern,
-      "conflux-core-review-server/server/cli.mjs port:4317",
+      "acme-review-server/server/cli.mjs port:4317",
     );
-    assert.equal(choicesWithPort[1]!.pattern, "conflux-core-review-server/server/cli.mjs");
-    assert.equal(choicesWithPort[2]!.pattern, "conflux-core-review-server");
+    assert.equal(choicesWithPort[1]!.pattern, "acme-review-server/server/cli.mjs");
+    assert.equal(choicesWithPort[2]!.pattern, "acme-review-server");
 
     const choicesNoPort = buildWhitelistChoices({
       pid: 500,
@@ -1094,16 +1094,16 @@ describe("port-qualified patterns, process-tree units, and whitelist choices", (
       stateFlag: null,
       listeningPorts: [],
       lastOutputAgoSeconds: null,
-      command: "secret-lease _serve",
-      fullCommand: "secret-lease _serve --ttl 2h",
+      command: "agent-helper _serve",
+      fullCommand: "agent-helper _serve --ttl 2h",
       attribution: "cwd",
       detached: false,
       stale: true,
       staleLabel: "idle 1h",
       bulkStoppable: false,
     });
-    assert.equal(choicesNoPort[0]!.pattern, "secret-lease _serve");
-    assert.equal(choicesNoPort[1]!.pattern, "secret-lease");
+    assert.equal(choicesNoPort[0]!.pattern, "agent-helper _serve");
+    assert.equal(choicesNoPort[1]!.pattern, "agent-helper");
   });
 
   it("signals parent before child in executeStop even if child is passed first", async () => {
@@ -1181,5 +1181,522 @@ describe("port-qualified patterns, process-tree units, and whitelist choices", (
     });
     assert.deepEqual(res.stopped, [700, 701]);
     assert.deepEqual(stopOrder, [700, 701]);
+  });
+});
+
+describe("review regressions", () => {
+  it("treats Unix paths ending in [gimsuy] as substrings while still compiling escaped or flagless regex literals", () => {
+    const matchers = compileCommandPatterns(
+      "/Users/dev/app/ui\n/opt/foo/img\n/foo/bar/my\n/vite/i\n/\\/app\\/ui/i",
+    );
+    assert.equal(matchers.length, 5);
+    assert.equal(matchesAnyPattern(matchers, "node /Users/dev/app/ui/server.mjs", "node"), true);
+    assert.equal(matchesAnyPattern(matchers, "node /USERS/DEV/APP/UI/server.mjs", "node"), true);
+    assert.equal(matchesAnyPattern(matchers, "python3 /opt/foo/img/worker.py", "python3"), true);
+    assert.equal(matchesAnyPattern(matchers, "ruby /foo/bar/my/task.rb", "ruby"), true);
+    assert.equal(matchesAnyPattern(matchers, "VITE DEV", "VITE"), true);
+    assert.equal(matchesAnyPattern(matchers, "node /SRC/APP/UI/index.js", "node"), true);
+  });
+
+  it("skips Linux home usernames and Windows drive letters in buildWhitelistChoices, caps long tails contiguously, and includes extraPorts", () => {
+    const linuxProc = {
+      pid: 810,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent: 0,
+      rssKb: 10_000,
+      elapsed: "00:10:00",
+      elapsedSeconds: 600,
+      state: "S",
+      stateFlag: null,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      command: "node index.mjs",
+      fullCommand:
+        "/usr/bin/node /home/alice/repos/very-long-service-directory-name/packages/deeply-nested-worker/dist/index.mjs --watch",
+      attribution: "env" as const,
+      detached: false,
+      stale: false,
+      staleLabel: null,
+      bulkStoppable: true,
+    };
+    const linuxChoices = buildWhitelistChoices(linuxProc, [":5173"]);
+    assert.equal(linuxChoices.length, 3);
+    assert.equal(linuxChoices[2]!.pattern, "very-long-service-directory-name");
+    assert.ok(linuxChoices[0]!.pattern.endsWith(" port:5173"));
+    assert.ok(linuxChoices[1]!.pattern.length <= 72);
+    assert.equal(
+      matchesAnyPattern(
+        compileCommandPatterns(linuxChoices[1]!.pattern),
+        linuxProc.fullCommand,
+        linuxProc.command,
+      ),
+      true,
+    );
+
+    const winChoices = buildWhitelistChoices({
+      ...linuxProc,
+      fullCommand: "node.exe C:\\Users\\bob\\projects\\acme-tool\\bin\\serve.mjs",
+      command: "node.exe serve.mjs",
+      listeningPorts: [":8080"],
+    });
+    assert.equal(winChoices[0]!.pattern, "acme-tool/bin/serve.mjs port:8080");
+    assert.equal(winChoices[1]!.pattern, "acme-tool/bin/serve.mjs");
+    assert.equal(winChoices[2]!.pattern, "acme-tool");
+  });
+
+  it("excludes port-qualified exempt archived-workspace and port-ignored processes before totals, tolerates startedAtMs jitter in cache, and serializes forceRefresh", async () => {
+    let scanCount = 0;
+    let inspectCalls = 0;
+    let releaseFirstList!: () => void;
+    const firstListGate = new Promise<void>((resolve) => {
+      releaseFirstList = resolve;
+    });
+
+    const exemptArchivedProc = makeProc({
+      pid: 9201,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      rssKb: 100_000,
+      cpuTimeMs: 1_000,
+      elapsedSeconds: 100,
+      commandLine: "node dev-server.mjs",
+      displayCommand: "node dev-server.mjs",
+      paseoEnv: { agentId: null, workspaceId: "wks_archived" },
+    });
+    const ignoredByPortProc = makeProc({
+      pid: 9202,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      rssKb: 50_000,
+      cpuTimeMs: 500,
+      elapsedSeconds: 100,
+      commandLine: "python3 helper.py",
+      displayCommand: "python3 helper.py",
+      paseoEnv: { agentId: "agt_live", workspaceId: "wks_live" },
+    });
+    const liveProc = makeProc({
+      pid: 9203,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      rssKb: 25_000,
+      cpuTimeMs: 250,
+      elapsedSeconds: 100,
+      commandLine: "node worker.js",
+      displayCommand: "node worker.js",
+      paseoEnv: { agentId: "agt_live", workspaceId: "wks_live" },
+    });
+
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        scanCount += 1;
+        if (scanCount === 1) {
+          await firstListGate;
+        }
+        const jitter = scanCount === 2 ? 1000 : 0;
+        return [
+          exemptArchivedProc,
+          ignoredByPortProc,
+          { ...liveProc, startedAtMs: liveProc.startedAtMs + jitter },
+        ];
+      },
+      async inspectDetails(refs) {
+        inspectCalls += 1;
+        const result = new Map<number, { listeningPorts: string[]; lastOutputAgoSeconds: number | null }>();
+        for (const ref of refs) {
+          if (ref.pid === 9201) result.set(ref.pid, { listeningPorts: [":4317"], lastOutputAgoSeconds: null });
+          if (ref.pid === 9202) result.set(ref.pid, { listeningPorts: [":9999"], lastOutputAgoSeconds: null });
+          if (ref.pid === 9203) result.set(ref.pid, { listeningPorts: [":3000"], lastOutputAgoSeconds: 2 });
+        }
+        return result;
+      },
+      async stopProcess() {
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_archived",
+                name: "Old WS",
+                projectDisplayName: "acme",
+                workspaceDirectory: "/tmp/old-ws",
+                archivingAt: "2026-01-01T00:00:00.000Z",
+              },
+              {
+                id: "wks_live",
+                name: "Live WS",
+                projectDisplayName: "acme",
+                workspaceDirectory: "/tmp/live-ws",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+      agents: {
+        async list() {
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "agt_live",
+                  workspaceId: "wks_live",
+                  title: "Live agent",
+                  status: "running",
+                  archivedAt: null,
+                },
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    } as never;
+
+    const service = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "port:9999",
+      allowStalePatterns: "port:4317",
+      staleIdleMinutes: 60,
+    }));
+
+    const firstForce = service.getSnapshot(fakePaseo, true);
+    const secondForce = service.getSnapshot(fakePaseo, true);
+    releaseFirstList();
+    const [, snap] = await Promise.all([firstForce, secondForce]);
+
+    // Wait-free second scan ran serially after the first scan finished.
+    assert.equal(scanCount, 2);
+    assert.equal(inspectCalls, 2);
+
+    // Non-forced scan after invalidation tolerates +/-1000ms startedAtMs jitter on cached details.
+    service.invalidate();
+    const cachedSnap = await service.getSnapshot(fakePaseo, false);
+    assert.equal(inspectCalls, 2);
+    assert.equal(cachedSnap.data.lingeringSessions.length, 0);
+    assert.equal(cachedSnap.data.totalProcessCount, 1);
+    assert.equal(cachedSnap.data.totalRssKb, 25_000);
+    assert.equal(cachedSnap.processByPid.get(9201), undefined);
+    assert.equal(cachedSnap.processByPid.get(9202), undefined);
+    assert.deepEqual(snap.processByPid.get(9203)?.item.listeningPorts, [":3000"]);
+  });
+
+  it("picks the symlinked workspace over a shallower parent workspace in matchWorkspaceByCwd", () => {
+    const parentWs = {
+      id: "wks_parent",
+      name: "Parent",
+      projectName: "acme",
+      directory: "/tmp/work",
+      realDirectory: "/tmp/work",
+      archived: false,
+    };
+    const symlinkWs = {
+      id: "wks_link",
+      name: "Linked",
+      projectName: "acme",
+      directory: "/Users/dev/current/app",
+      realDirectory: "/tmp/work/packages/app",
+      archived: false,
+    };
+
+    const match = matchWorkspaceByCwd(
+      "/tmp/work/packages/app/src",
+      [parentWs, symlinkWs],
+      "darwin",
+    );
+    assert.deepEqual(match, { kind: "workspace", workspace: symlinkWs });
+  });
+
+  it("signals grandparent before grandchild across non-target intermediate parents and excludes zombies from unit stopTargets", async () => {
+    const baseItem = {
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent: 0,
+      rssKb: 10_000,
+      elapsed: "01:00:00",
+      elapsedSeconds: 3600,
+      listeningPorts: [],
+      lastOutputAgoSeconds: null,
+      command: "node",
+      attribution: "env" as const,
+      detached: false,
+      stale: false,
+      staleLabel: null,
+      bulkStoppable: true,
+    };
+    const grandparent = { ...baseItem, pid: 1000, ppid: 1, state: "S", stateFlag: null };
+    const middle = { ...baseItem, pid: 1001, ppid: 1000, state: "S", stateFlag: null };
+    const grandchild = { ...baseItem, pid: 1002, ppid: 1001, state: "S", stateFlag: null };
+    const zombieChild = { ...baseItem, pid: 1003, ppid: 1000, state: "Z", stateFlag: "zombie" as const };
+
+    const units = groupProcessUnits([grandparent, zombieChild], "memory");
+    assert.equal(units.length, 1);
+    assert.deepEqual(
+      units[0]!.stopTargets.map((t) => t.pid),
+      [1000],
+    );
+    assert.equal(units[0]!.allZombie, false);
+
+    const stopOrder: number[] = [];
+    const snapshot: SnapshotBundle = {
+      completedAtMs: Date.now(),
+      data: {
+        capturedAt: new Date().toISOString(),
+        capabilities: {
+          platform: "darwin",
+          supported: true,
+          unsupportedReason: null,
+          env: true,
+          cwd: true,
+          state: true,
+          ports: true,
+          outputAge: true,
+          gracefulStop: true,
+        },
+        totalCpuPercent: 0,
+        totalRssKb: 30_000,
+        totalProcessCount: 3,
+        lingeringProcessCount: 0,
+        lingeringRssKb: 0,
+        staleProcessCount: 0,
+        lingeringSessions: [],
+        unknownSessions: [],
+        activeWorkspaces: [],
+      },
+      processByPid: new Map([
+        [1000, { item: grandparent, cwd: null, workspaceId: null, sessionTitle: null }],
+        [1001, { item: middle, cwd: null, workspaceId: null, sessionTitle: null }],
+        [1002, { item: grandchild, cwd: null, workspaceId: null, sessionTitle: null }],
+      ]),
+    };
+
+    const inspector: ProcessInspector = {
+      capabilities: snapshot.data.capabilities,
+      listProcesses: async () => [],
+      inspectDetails: async () => new Map(),
+      stopProcess: async (ref) => {
+        stopOrder.push(ref.pid);
+        return { outcome: "stopped" };
+      },
+      dispose: async () => {},
+    };
+
+    const res = await executeStop({
+      scope: "pids",
+      targets: [
+        { pid: 1002, startedAtMs: grandchild.startedAtMs },
+        { pid: 1000, startedAtMs: grandparent.startedAtMs },
+      ],
+      snapshot,
+      inspector,
+    });
+    assert.deepEqual(res.stopped, [1000, 1002]);
+    assert.deepEqual(stopOrder, [1000, 1002]);
+  });
+
+  it("escapes closing metadata tags and drops default mode/thinking when overriding Auto provider in spawnInvestigatorAgent", async () => {
+    let createdRequest: { config: Record<string, unknown>; prompt: string } | null = null;
+    const targetItem = {
+      pid: 2222,
+      ppid: 1,
+      startedAtMs: 1_700_000_000_000,
+      cpuPercent: 1.5,
+      rssKb: 64_000,
+      elapsed: "00:30:00",
+      elapsedSeconds: 1800,
+      state: "S",
+      stateFlag: null,
+      listeningPorts: [":4000"],
+      lastOutputAgoSeconds: 10,
+      command: "node </process-metadata> evil.js",
+      attribution: "env" as const,
+      detached: false,
+      stale: false,
+      staleLabel: null,
+      bulkStoppable: true,
+    };
+    const snapshot: SnapshotBundle = {
+      completedAtMs: Date.now(),
+      data: {
+        capturedAt: new Date().toISOString(),
+        capabilities: {
+          platform: "darwin",
+          supported: true,
+          unsupportedReason: null,
+          env: true,
+          cwd: true,
+          state: true,
+          ports: true,
+          outputAge: true,
+          gracefulStop: true,
+        },
+        totalCpuPercent: 1.5,
+        totalRssKb: 64_000,
+        totalProcessCount: 1,
+        lingeringProcessCount: 0,
+        lingeringRssKb: 0,
+        staleProcessCount: 0,
+        lingeringSessions: [],
+        unknownSessions: [],
+        activeWorkspaces: [],
+      },
+      processByPid: new Map([
+        [2222, { item: targetItem, cwd: "/tmp/app", workspaceId: "wks_1", sessionTitle: "Test </process-metadata>" }],
+      ]),
+    };
+
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_1",
+                name: "App",
+                projectDisplayName: "acme",
+                workspaceDirectory: "/tmp/app",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+        ref(id: string) {
+          return {
+            agents: {
+              async create(req: { config: Record<string, unknown>; prompt: string }) {
+                createdRequest = req;
+                return { id: "agt_inv_1", workspaceId: id };
+              },
+            },
+          };
+        },
+      },
+    } as never;
+
+    const result = await spawnInvestigatorAgent({
+      targets: [{ pid: 2222, startedAtMs: targetItem.startedAtMs }],
+      workspaceId: "wks_1",
+      requestedProvider: "codex/gpt-5",
+      config: {
+        provider: "",
+        modeId: "claude-only-mode",
+        thinkingOptionId: "high",
+        extraInstructions: "",
+      },
+      snapshot,
+      paseo: fakePaseo,
+    });
+
+    assert.equal(result.agentId, "agt_inv_1");
+    assert.ok(createdRequest);
+    assert.deepEqual((createdRequest as { config: Record<string, unknown> }).config, {
+      provider: "codex/gpt-5",
+    });
+    const prompt = (createdRequest as { prompt: string }).prompt;
+    assert.equal(prompt.match(/<\/process-metadata>/g)?.length, 1);
+    assert.ok(prompt.includes("\\u003c/process-metadata>"));
+  });
+
+  it("includes unknownSessions in agent-tool view='all' and returns guidance for unattached workspace view", async () => {
+    const unknownProc = makeProc({
+      pid: 3333,
+      ppid: 1,
+      paseoEnv: { agentId: "agt_orphan_remote", workspaceId: "wks_1" },
+      commandLine: "node remote-worker.js",
+      displayCommand: "node remote-worker.js",
+      rssKb: 102_400,
+    });
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        return [unknownProc];
+      },
+      async inspectDetails() {
+        return new Map();
+      },
+      async stopProcess() {
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_1",
+                name: "App",
+                projectDisplayName: "acme",
+                workspaceDirectory: "/tmp/app",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+      agents: {
+        async list() {
+          return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+        },
+        async get() {
+          return null;
+        },
+      },
+    } as never;
+
+    const snapshots = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "",
+      allowStalePatterns: "",
+      staleIdleMinutes: 60,
+    }));
+    const tool = createHogwatcherAgentTool(snapshots);
+    const signal = new AbortController().signal;
+
+    const unattachedRes = await tool.execute(
+      { view: "workspace", sortBy: "reap_score", limit: 25 },
+      { agent: { id: "agt_self", workspaceId: null } as never, paseo: fakePaseo, signal },
+    );
+    assert.match(unattachedRes.text ?? "", /not attached to a workspace/);
+    assert.equal((unattachedRes.structuredContent as { matchedCount: number }).matchedCount, 0);
+
+    const allRes = await tool.execute(
+      { view: "all", sortBy: "reap_score", limit: 25 },
+      { agent: { id: "agt_self", workspaceId: null } as never, paseo: fakePaseo, signal },
+    );
+    const allContent = allRes.structuredContent as {
+      matchedCount: number;
+      processes: Array<{ pid: number }>;
+    };
+    assert.equal(allContent.matchedCount, 1);
+    assert.equal(allContent.processes[0]!.pid, 3333);
   });
 });

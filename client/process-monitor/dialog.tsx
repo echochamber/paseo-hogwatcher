@@ -14,61 +14,60 @@ import {
   useToast,
   WorkspaceRowBadge,
 } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
-  type AgentProcessGroup,
-  type InvestigatorOption,
+  compareByMetric,
+  formatCpu,
+  formatMemory,
+  splitPatternLines,
+} from "../../shared/format";
+import {
+  DEFAULT_HOGWATCHER_SETTINGS,
   type ProcessItem,
   type ProcessRef,
-  type WorkspaceProcessGroup,
   hogwatcherSettings,
   processInvestigateRpc,
-  processInvestigatorOptionsRpc,
   processKillRpc,
 } from "../../shared/process-monitor";
 import {
   type ProcessScope,
+  type ProjectWorkspaceGroup,
   buildScopeOptions,
   filterSnapshotByScope,
+  groupWorkspacesByProject,
   isSameScope,
 } from "../../shared/process-monitor/scope";
 import {
-  type ProcessUnit,
-  collectUniquePorts,
-  formatUnitPorts,
-  groupProcessUnits,
-} from "../../shared/process-monitor/units";
-import { MONO_FONT } from "../ui/mono";
-import {
+  InfoTooltip,
   MetricColumns,
   QuietButton,
-  QuietIconButton,
   StatBlock,
   type ThemeColors,
   pluralize,
-  tabIconName,
 } from "./components";
 import {
   type InvestigateConfirmTarget,
   InvestigateConfirmModal,
   type ProcessDetailTarget,
   ProcessDetailsModal,
-  type ProcessHierarchy,
   StopIdleConfirmModal,
   WhitelistProcessModal,
 } from "./modals";
+import {
+  ProjectGroupCard,
+  SessionCard,
+  type SortMode,
+  type StopRequest,
+} from "./process-rows";
 import { requestOpenWhitelistEditor } from "./settings";
 import {
-  formatCpu,
-  formatMemory,
   useFooterSnapshotSummary,
   useForceRefreshProcessSnapshot,
+  useInvestigatorOptions,
   useProcessSnapshot,
   useWorkspaceBadgeSummary,
 } from "./use-snapshot";
-
-type SortMode = "memory" | "cpu";
 
 export interface OpenModalOptions {
   scope?: ProcessScope;
@@ -83,14 +82,6 @@ export function requestProcessMonitorModal(options?: OpenModalOptions): boolean 
   if (!open) return false;
   open(options);
   return true;
-}
-
-interface ProjectGroup {
-  key: string;
-  projectName: string | null;
-  workspaces: WorkspaceProcessGroup[];
-  rssKb: number;
-  cpuPercent: number;
 }
 
 function SessionProcessesBody({
@@ -124,30 +115,39 @@ function SessionProcessesBody({
   const [savingWhitelist, setSavingWhitelist] = useState(false);
   const [savedWhitelistPattern, setSavedWhitelistPattern] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<InvestigateConfirmTarget | null>(null);
-  const [hoveredProcKey, setHoveredProcKey] = useState<string | null>(null);
-  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
-  const [residualInfoOpen, setResidualInfoOpen] = useState(false);
   const [confirmStopIdleOpen, setConfirmStopIdleOpen] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<string>("");
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [investigatorOptions, setInvestigatorOptions] = useState<{
-    defaultProvider: string;
-    options: InvestigatorOption[];
-  }>({ defaultProvider: "", options: [] });
-  const [loadingOptions, setLoadingOptions] = useState(false);
+  const userSelectedProviderRef = useRef(false);
 
   const { data, isLoading, error } = useProcessSnapshot(true);
   const settings = useSettings(hogwatcherSettings);
+  const optionsQuery = useInvestigatorOptions(confirmTarget !== null);
   const forceRefresh = useForceRefreshProcessSnapshot();
   const stopProcesses = useRpc(processKillRpc);
   const investigateProcesses = useRpc(processInvestigateRpc);
-  const fetchInvestigatorOptions = useRpc(processInvestigatorOptionsRpc);
   const toast = useToast();
+
+  const investigatorOptions = useMemo(
+    () =>
+      optionsQuery.data ?? {
+        defaultProvider: "",
+        options: [],
+      },
+    [optionsQuery.data],
+  );
+
+  useEffect(() => {
+    if (confirmTarget && optionsQuery.data && !userSelectedProviderRef.current) {
+      setSelectedProvider(optionsQuery.data.defaultProvider);
+    }
+  }, [confirmTarget, optionsQuery.data]);
 
   useEffect(() => {
     setScope(initialOptions?.scope ?? { kind: "all" });
     setScopeMenuOpen(false);
+    setStopMenuOpen(false);
     if (initialOptions?.expandWorkspaceId) {
       setExpandedWorkspaces((prev) => ({ ...prev, [initialOptions.expandWorkspaceId!]: true }));
     }
@@ -171,10 +171,7 @@ function SessionProcessesBody({
 
   const sortedLingering = useMemo(() => {
     if (!scoped) return [];
-    const cmp =
-      sortMode === "cpu"
-        ? (a: { cpuPercent: number }, b: { cpuPercent: number }) => b.cpuPercent - a.cpuPercent
-        : (a: { rssKb: number }, b: { rssKb: number }) => b.rssKb - a.rssKb;
+    const cmp = compareByMetric(sortMode);
     return [...scoped.lingeringSessions]
       .map((session) => ({ ...session, processes: [...session.processes].sort(cmp) }))
       .sort(cmp);
@@ -182,51 +179,22 @@ function SessionProcessesBody({
 
   const sortedUnknown = useMemo(() => {
     if (!scoped) return [];
-    const cmp =
-      sortMode === "cpu"
-        ? (a: { cpuPercent: number }, b: { cpuPercent: number }) => b.cpuPercent - a.cpuPercent
-        : (a: { rssKb: number }, b: { rssKb: number }) => b.rssKb - a.rssKb;
+    const cmp = compareByMetric(sortMode);
     return [...scoped.unknownSessions]
       .map((session) => ({ ...session, processes: [...session.processes].sort(cmp) }))
       .sort(cmp);
   }, [scoped, sortMode]);
 
-  const projectGroups = useMemo<ProjectGroup[]>(() => {
+  const projectGroups = useMemo<ProjectWorkspaceGroup[]>(() => {
     if (!scoped) return [];
-    const cmp =
-      sortMode === "cpu"
-        ? (a: { cpuPercent: number }, b: { cpuPercent: number }) => b.cpuPercent - a.cpuPercent
-        : (a: { rssKb: number }, b: { rssKb: number }) => b.rssKb - a.rssKb;
-
-    const sortedWorkspaces = [...scoped.activeWorkspaces]
-      .map((ws) => ({
-        ...ws,
-        tabs: [...ws.tabs]
-          .map((tab) => ({ ...tab, processes: [...tab.processes].sort(cmp) }))
-          .sort(cmp),
-      }))
-      .sort(cmp);
-
-    const byProject = new Map<string, ProjectGroup>();
-    for (const ws of sortedWorkspaces) {
-      const key = ws.projectName ?? `__standalone__:${ws.workspaceId}`;
-      let group = byProject.get(key);
-      if (!group) {
-        group = {
-          key,
-          projectName: ws.projectName,
-          workspaces: [],
-          rssKb: 0,
-          cpuPercent: 0,
-        };
-        byProject.set(key, group);
-      }
-      group.workspaces.push(ws);
-      group.rssKb += ws.rssKb;
-      group.cpuPercent += ws.cpuPercent;
-    }
-
-    return [...byProject.values()].sort(cmp);
+    const cmp = compareByMetric(sortMode);
+    const sortedWorkspaces = scoped.activeWorkspaces.map((ws) => ({
+      ...ws,
+      tabs: [...ws.tabs]
+        .map((tab) => ({ ...tab, processes: [...tab.processes].sort(cmp) }))
+        .sort(cmp),
+    }));
+    return groupWorkspacesByProject(sortedWorkspaces, sortMode);
   }, [scoped, sortMode]);
 
   const bulkResidualRefs = useMemo<ProcessRef[]>(() => {
@@ -258,6 +226,8 @@ function SessionProcessesBody({
   const stopVerb = gracefulStop ? "Stop" : "End";
 
   async function handleRefresh() {
+    setScopeMenuOpen(false);
+    setStopMenuOpen(false);
     setRefreshing(true);
     try {
       await forceRefresh();
@@ -268,80 +238,77 @@ function SessionProcessesBody({
     }
   }
 
-  async function handleStop(params: {
-    scope: "pids" | "residual" | "idle";
-    targets?: ProcessRef[];
-    label: string;
-  }) {
-    const trackedPids = (params.targets ?? []).map((t) => t.pid);
-    if (trackedPids.length > 0) {
-      setStoppingPids((prev) => new Set([...prev, ...trackedPids]));
-    }
-    try {
-      const result = await stopProcesses({
-        scope: params.scope,
-        ...(params.targets ? { targets: params.targets } : {}),
-      });
-      if (result.stopped.length > 0) {
-        toast.show(
-          `${gracefulStop ? "Stopped" : "Ended"} ${pluralize(result.stopped.length, "process", "processes")} (${params.label})`,
-          { variant: "success" },
-        );
-      }
-      if (result.stillRunning.length > 0) {
-        toast.show(
-          `Signaled ${pluralize(result.stillRunning.length, "process", "processes")}, still running`,
-          { variant: "warning" },
-        );
-      }
-      if (result.failed.length > 0) {
-        toast.error(
-          `Could not stop ${pluralize(result.failed.length, "process", "processes")}: ${result.failed[0]?.error ?? "unknown error"}`,
-        );
-      }
-      await forceRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not stop process.");
-    } finally {
+  const handleStop = useCallback(
+    async (params: StopRequest) => {
+      const trackedPids = (params.targets ?? []).map((t) => t.pid);
       if (trackedPids.length > 0) {
-        setStoppingPids((prev) => {
-          const next = new Set(prev);
-          for (const pid of trackedPids) next.delete(pid);
-          return next;
-        });
+        setStoppingPids((prev) => new Set([...prev, ...trackedPids]));
       }
-    }
-  }
+      try {
+        const result = await stopProcesses({
+          scope: params.scope,
+          ...(params.targets ? { targets: params.targets } : {}),
+        });
+        if (result.stopped.length > 0) {
+          toast.show(
+            `${gracefulStop ? "Stopped" : "Ended"} ${pluralize(result.stopped.length, "process", "processes")} (${params.label})`,
+            { variant: "success" },
+          );
+        }
+        if (result.stillRunning.length > 0) {
+          toast.show(
+            `Signaled ${pluralize(result.stillRunning.length, "process", "processes")}, still running`,
+            { variant: "warning" },
+          );
+        }
+        if (result.failed.length > 0) {
+          toast.error(
+            `Could not stop ${pluralize(result.failed.length, "process", "processes")}: ${result.failed[0]?.error ?? "unknown error"}`,
+          );
+        }
+        await forceRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not stop process.");
+      } finally {
+        if (trackedPids.length > 0) {
+          setStoppingPids((prev) => {
+            const next = new Set(prev);
+            for (const pid of trackedPids) next.delete(pid);
+            return next;
+          });
+        }
+      }
+    },
+    [stopProcesses, gracefulStop, toast, forceRefresh],
+  );
 
-  async function handleOpenAgent(agentId: string) {
-    const target = client.composers({ agentId })[0];
-    if (!target) {
-      toast.error("Agent tab is not available on this host.");
-      return;
-    }
-    try {
-      onCloseParent?.();
-      await target.focus();
-    } catch {
-      toast.error("Could not focus agent tab.");
-    }
-  }
+  const handleOpenAgent = useCallback(
+    async (agentId: string) => {
+      const target = client.composers({ agentId })[0];
+      if (!target) {
+        toast.error("Agent tab is not available on this host.");
+        return;
+      }
+      try {
+        onCloseParent?.();
+        await target.focus();
+      } catch {
+        toast.error("Could not focus agent tab.");
+      }
+    },
+    [client, onCloseParent, toast],
+  );
 
-  function openInvestigateConfirm(target: InvestigateConfirmTarget) {
-    setConfirmTarget(target);
-    setModelPickerOpen(false);
-    setSelectedProvider(investigatorOptions.defaultProvider);
-    setLoadingOptions(true);
-    void fetchInvestigatorOptions({})
-      .then((res) => {
-        setInvestigatorOptions(res);
-        setSelectedProvider(res.defaultProvider);
-      })
-      .catch(() => {})
-      .finally(() => {
-        setLoadingOptions(false);
-      });
-  }
+  const openInvestigateConfirm = useCallback(
+    (target: InvestigateConfirmTarget) => {
+      userSelectedProviderRef.current = false;
+      setConfirmTarget(target);
+      setModelPickerOpen(false);
+      setSelectedProvider(optionsQuery.data?.defaultProvider ?? "");
+      void optionsQuery.refetch();
+    },
+    [optionsQuery],
+  );
 
   async function handleConfirmInvestigate() {
     if (!confirmTarget || confirmTarget.targets.length === 0) return;
@@ -370,27 +337,6 @@ function SessionProcessesBody({
     }
   }
 
-  useEffect(() => {
-    return () => {
-      if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
-    };
-  }, []);
-
-  function scheduleCommandHover(procKey: string) {
-    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
-    hoverTimerRef.current = setTimeout(() => {
-      setHoveredProcKey(procKey);
-    }, 150);
-  }
-
-  function clearCommandHover(procKey?: string) {
-    if (hoverTimerRef.current) {
-      clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-    setHoveredProcKey((prev) => (!procKey || prev === procKey ? null : prev));
-  }
-
   function openWhitelistSettings() {
     setWhitelistTarget(null);
     setSavedWhitelistPattern(null);
@@ -409,10 +355,7 @@ function SessionProcessesBody({
     }
     setSavingWhitelist(true);
     try {
-      const existingLines = settings.values.allowStalePatterns
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
+      const existingLines = splitPatternLines(settings.values.allowStalePatterns);
       const alreadyPresent = existingLines.some(
         (line) => line.toLowerCase() === trimmed.toLowerCase(),
       );
@@ -439,709 +382,30 @@ function SessionProcessesBody({
     }
   }
 
-  function renderProcessRow(proc: ProcessItem, context: ProcessHierarchy) {
-    const rowKey = `${proc.pid}:${proc.startedAtMs}`;
-    const busy = stoppingPids.has(proc.pid);
-    const investigateKey = `pid:${proc.pid}`;
-    const investigating = investigatingKey === investigateKey;
-    const isZombie = proc.stateFlag === "zombie";
-    const fullCommand = proc.fullCommand || proc.command;
-    const hasHoverTooltip = fullCommand !== proc.command || proc.command.length > 26;
-    const isHovered = hasHoverTooltip && hoveredProcKey === rowKey;
-    const portLabel =
-      context.isLingering && !proc.isDirectAgentRoot && proc.listeningPorts.length > 0
-        ? formatUnitPorts(proc.listeningPorts)
-        : "";
+  const handleToggleLingering = useCallback(
+    (sessionId: string, currentExpanded: boolean) => {
+      setExpandedLingering((prev) => ({ ...prev, [sessionId]: !currentExpanded }));
+    },
+    [],
+  );
 
-    return (
-      <View
-        key={rowKey}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          paddingVertical: 5,
-          zIndex: isHovered ? 50 : 1,
-        }}
-      >
-        <View style={{ position: "relative", flex: 1, minWidth: 0 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`View details for ${proc.command}`}
-            onHoverIn={hasHoverTooltip ? () => scheduleCommandHover(rowKey) : undefined}
-            onHoverOut={hasHoverTooltip ? () => clearCommandHover(rowKey) : undefined}
-            onPress={() => {
-              clearCommandHover();
-              setDetailTarget({ proc, ...context });
-            }}
-            style={{ flex: 1, minWidth: 0, gap: 2 }}
-          >
-            {({ pressed }) => (
-              <View style={{ opacity: pressed ? 0.72 : 1, gap: 2 }}>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: colors.foreground,
-                    fontSize: 12,
-                    fontFamily: MONO_FONT,
-                  }}
-                >
-                  {proc.command}
-                </Text>
-                {proc.stale && proc.staleLabel ? (
-                  <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11 }}>
-                    {proc.staleLabel}
-                  </Text>
-                ) : portLabel ? (
-                  <Text
-                    numberOfLines={1}
-                    style={{ color: colors.foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}
-                  >
-                    {portLabel}
-                  </Text>
-                ) : null}
-              </View>
-            )}
-          </Pressable>
+  const handleToggleWorkspace = useCallback((workspaceId: string, currentExpanded: boolean) => {
+    setExpandedWorkspaces((prev) => ({ ...prev, [workspaceId]: !currentExpanded }));
+  }, []);
 
-          {isHovered ? (
-            <View
-              pointerEvents="none"
-              style={{
-                position: "absolute",
-                bottom: "100%",
-                left: 0,
-                marginBottom: 4,
-                minWidth: 220,
-                maxWidth: 440,
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface1,
-                zIndex: 60,
-              }}
-            >
-              <Text
-                style={{
-                  color: colors.foreground,
-                  fontSize: 11,
-                  fontFamily: MONO_FONT,
-                }}
-              >
-                {fullCommand}
-              </Text>
-            </View>
-          ) : null}
-        </View>
+  const handleToggleTab = useCallback((tabId: string, currentExpanded: boolean) => {
+    setExpandedTabs((prev) => ({ ...prev, [tabId]: !currentExpanded }));
+  }, []);
 
-        <MetricColumns
-          memory={formatMemory(proc.rssKb)}
-          cpu={formatCpu(proc.cpuPercent)}
-          compact={compact}
-          colors={colors}
-          secondaryAction={
-            <QuietIconButton
-              icon="Search"
-              label={`Investigate ${proc.command} with agent`}
-              disabled={investigatingKey !== null}
-              colors={colors}
-              onPress={() =>
-                openInvestigateConfirm({
-                  key: investigateKey,
-                  targets: [{ pid: proc.pid, startedAtMs: proc.startedAtMs }],
-                  workspaceId: context.workspaceId,
-                  sessionTitle: context.sessionTitle,
-                  targetLabel: proc.command,
-                })
-              }
-            />
-          }
-          action={
-            !isZombie ? (
-              <QuietButton
-                label={investigating ? "..." : stopVerb}
-                tone={context.isLingering ? "danger" : "default"}
-                disabled={busy || investigating}
-                colors={colors}
-                onPress={() =>
-                  void handleStop({
-                    scope: "pids",
-                    targets: [{ pid: proc.pid, startedAtMs: proc.startedAtMs }],
-                    label: proc.command,
-                  })
-                }
-              />
-            ) : undefined
-          }
-        />
-      </View>
-    );
-  }
+  const handleToggleUnit = useCallback((unitKey: string) => {
+    setExpandedUnits((prev) => ({ ...prev, [unitKey]: !(prev[unitKey] ?? false) }));
+  }, []);
 
-  function renderProcessUnit(unit: ProcessUnit, context: ProcessHierarchy) {
-    if (unit.processes.length <= 1) {
-      return renderProcessRow(unit.root, context);
-    }
-
-    const isExpanded = expandedUnits[unit.key] ?? false;
-    const anyBusy = unit.stopTargets.some((t) => stoppingPids.has(t.pid));
-    const investigateKey = `unit:${unit.key}`;
-    const investigating = investigatingKey === investigateKey;
-    const portsText = !unit.root.isDirectAgentRoot ? formatUnitPorts(unit.listeningPorts) : "";
-    const metaParts = [`${unit.processes.length} procs`];
-    if (portsText) metaParts.push(portsText);
-    const metaLine = metaParts.join(" · ");
-
-    return (
-      <View key={`unit-${unit.key}`} style={{ gap: 2 }}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            paddingVertical: 5,
-          }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`${isExpanded ? "Collapse" : "Expand"} ${unit.root.command} (${unit.processes.length} processes)`}
-            onPress={() =>
-              setExpandedUnits((prev) => ({ ...prev, [unit.key]: !isExpanded }))
-            }
-            style={{
-              flex: 1,
-              minWidth: 0,
-              flexDirection: "row",
-              alignItems: "flex-start",
-              gap: 6,
-            }}
-          >
-            {({ pressed }) => (
-              <>
-                <View style={{ paddingTop: 2 }}>
-                  <Icon
-                    name={isExpanded ? "ChevronDown" : "ChevronRight"}
-                    size={12}
-                    color={colors.foregroundMuted}
-                  />
-                </View>
-                <View style={{ flex: 1, minWidth: 0, opacity: pressed ? 0.72 : 1, gap: 2 }}>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: colors.foreground,
-                      fontSize: 12,
-                      fontFamily: MONO_FONT,
-                    }}
-                  >
-                    {unit.root.command}
-                  </Text>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: unit.stale ? colors.statusWarning : colors.foregroundMuted,
-                      fontSize: 11,
-                      fontFamily: unit.stale ? undefined : MONO_FONT,
-                    }}
-                  >
-                    {unit.stale && unit.staleLabel ? `${unit.processes.length} procs · ${unit.staleLabel}` : metaLine}
-                  </Text>
-                </View>
-              </>
-            )}
-          </Pressable>
-
-          <MetricColumns
-            memory={formatMemory(unit.rssKb)}
-            cpu={formatCpu(unit.cpuPercent)}
-            compact={compact}
-            colors={colors}
-            secondaryAction={
-              <QuietIconButton
-                icon="Search"
-                label={`Investigate ${unit.root.command} (${unit.processes.length} processes) with agent`}
-                disabled={investigatingKey !== null}
-                colors={colors}
-                onPress={() =>
-                  openInvestigateConfirm({
-                    key: investigateKey,
-                    targets: unit.stopTargets,
-                    workspaceId: context.workspaceId,
-                    sessionTitle: context.sessionTitle,
-                    targetLabel: `${unit.root.command} (${pluralize(unit.processes.length, "process", "processes")})`,
-                  })
-                }
-              />
-            }
-            action={
-              !unit.allZombie ? (
-                <QuietButton
-                  label={investigating ? "..." : stopVerb}
-                  tone={context.isLingering ? "danger" : "default"}
-                  disabled={anyBusy || investigating}
-                  colors={colors}
-                  onPress={() =>
-                    void handleStop({
-                      scope: "pids",
-                      targets: unit.stopTargets,
-                      label: unit.root.command,
-                    })
-                  }
-                />
-              ) : undefined
-            }
-          />
-        </View>
-
-        {isExpanded ? (
-          <View
-            style={{
-              marginLeft: 12,
-              paddingLeft: 10,
-              borderLeftWidth: 1,
-              borderLeftColor: colors.border,
-            }}
-          >
-            {unit.processes.map((proc) => renderProcessRow(proc, context))}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-
-  function renderSessionCard(session: AgentProcessGroup, isUnknown: boolean) {
-    const refs: ProcessRef[] = session.processes.map((p) => ({
-      pid: p.pid,
-      startedAtMs: p.startedAtMs,
-    }));
-    const anyBusy = refs.some((r) => stoppingPids.has(r.pid));
-    const defaultExpanded =
-      (scope.kind === "session" && (session.id === scope.sessionId || session.agentId === scope.sessionId)) ||
-      (scope.kind === "workspace" && session.workspaceId === scope.workspaceId);
-    const isExpanded = expandedLingering[session.id] ?? defaultExpanded;
-
-    const containsHover =
-      hoveredProcKey !== null &&
-      session.processes.some((p) => `${p.pid}:${p.startedAtMs}` === hoveredProcKey);
-
-    const sessionUnits = groupProcessUnits(session.processes, sortMode);
-    const sessionPorts = !isUnknown
-      ? formatUnitPorts(
-          collectUniquePorts(
-            session.processes.flatMap((p) => (p.isDirectAgentRoot ? [] : p.listeningPorts)),
-          ),
-        )
-      : "";
-
-    return (
-      <View
-        key={`session-${session.id}`}
-        style={{
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: colors.border,
-          borderLeftWidth: isUnknown ? 1 : 3,
-          borderLeftColor: isUnknown ? colors.border : colors.statusWarning,
-          backgroundColor: colors.surface1,
-          paddingVertical: 10,
-          paddingHorizontal: 12,
-          gap: 8,
-          zIndex: containsHover ? 30 : 1,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            onPress={() =>
-              setExpandedLingering((prev) => ({ ...prev, [session.id]: !isExpanded }))
-            }
-            style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}
-          >
-            <Icon
-              name={isExpanded ? "ChevronDown" : "ChevronRight"}
-              size={14}
-              color={colors.foregroundMuted}
-            />
-            <Icon name={tabIconName(session.kind)} size={14} color={colors.foregroundMuted} />
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text
-                numberOfLines={1}
-                style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}
-              >
-                {session.title}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: isUnknown ? colors.foregroundMuted : colors.statusWarning,
-                  fontSize: 11,
-                }}
-              >
-                {pluralize(session.processes.length, "process", "processes")}
-                {sessionPorts ? ` · ${sessionPorts}` : ""}
-              </Text>
-            </View>
-          </Pressable>
-
-          <MetricColumns
-            memory={formatMemory(session.rssKb)}
-            cpu={formatCpu(session.cpuPercent)}
-            compact={compact}
-            colors={colors}
-            secondaryAction={
-              <QuietIconButton
-                icon="Search"
-                label={`Investigate ${session.title} with agent`}
-                disabled={investigatingKey !== null}
-                colors={colors}
-                onPress={() =>
-                  openInvestigateConfirm({
-                    key: `session:${session.id}`,
-                    targets: refs,
-                    workspaceId: session.workspaceId,
-                    sessionTitle: session.title,
-                    targetLabel: `${session.title} (${pluralize(session.processes.length, "process", "processes")})`,
-                  })
-                }
-              />
-            }
-            action={
-              !isUnknown ? (
-                <QuietButton
-                  label={stopVerb}
-                  tone="danger"
-                  disabled={anyBusy}
-                  colors={colors}
-                  onPress={() =>
-                    void handleStop({ scope: "pids", targets: refs, label: session.title })
-                  }
-                />
-              ) : undefined
-            }
-          />
-        </View>
-
-        {isExpanded ? (
-          <View
-            style={{
-              borderTopWidth: 1,
-              borderTopColor: colors.border,
-              paddingTop: 6,
-              paddingLeft: 22,
-            }}
-          >
-            {sessionUnits.map((unit) =>
-              renderProcessUnit(unit, {
-                projectName: null,
-                workspaceName: null,
-                workspaceId: session.workspaceId,
-                sessionTitle: session.title,
-                sessionKind: session.kind,
-                isLingering: !isUnknown,
-                isUnknown,
-              }),
-            )}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-
-  function renderExpandableTab(
-    tab: AgentProcessGroup,
-    ws: WorkspaceProcessGroup,
-    options?: { asWorkspaceRow?: boolean; hasTopDivider?: boolean },
-  ) {
-    const defaultExpanded =
-      scope.kind === "session" ||
-      (scope.kind === "workspace" && Boolean(options?.asWorkspaceRow));
-    const isExpanded = expandedTabs[tab.id] ?? defaultExpanded;
-    const isWorkspaceRow = options?.asWorkspaceRow ?? false;
-    const title = isWorkspaceRow ? ws.workspaceName : tab.title;
-
-    const containsHover =
-      hoveredProcKey !== null &&
-      tab.processes.some((p) => `${p.pid}:${p.startedAtMs}` === hoveredProcKey);
-
-    return (
-      <View
-        key={isWorkspaceRow ? `ws-${ws.workspaceId}` : `tab-${tab.id}`}
-        style={{
-          ...(options?.hasTopDivider
-            ? { borderTopWidth: 1, borderTopColor: colors.border, marginTop: 6, paddingTop: 10 }
-            : isWorkspaceRow
-              ? {}
-              : { paddingVertical: 6 }),
-          gap: 6,
-          zIndex: containsHover ? 30 : 1,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setExpandedTabs((prev) => ({ ...prev, [tab.id]: !isExpanded }))}
-            style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}
-          >
-            <Icon
-              name={isExpanded ? "ChevronDown" : "ChevronRight"}
-              size={isWorkspaceRow ? 14 : 13}
-              color={colors.foregroundMuted}
-            />
-            <Icon
-              name={tabIconName(tab.kind)}
-              size={isWorkspaceRow ? 14 : 13}
-              color={colors.foregroundMuted}
-            />
-            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: colors.foreground,
-                  fontSize: 13,
-                  fontWeight: isWorkspaceRow ? "600" : "500",
-                }}
-              >
-                {title}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: tab.staleCount > 0 ? colors.statusWarning : colors.foregroundMuted,
-                  fontSize: 11,
-                }}
-              >
-                {pluralize(tab.processes.length, "process", "processes")}
-                {tab.staleCount > 0 ? `, ${tab.staleCount} idle` : ""}
-              </Text>
-            </View>
-          </Pressable>
-
-          <MetricColumns
-            memory={formatMemory(tab.rssKb)}
-            cpu={formatCpu(tab.cpuPercent)}
-            compact={compact}
-            colors={colors}
-            action={
-              tab.agentId ? (
-                <QuietButton
-                  label="Open"
-                  colors={colors}
-                  onPress={() => void handleOpenAgent(tab.agentId!)}
-                />
-              ) : undefined
-            }
-          />
-        </View>
-
-        {isExpanded ? (
-          <View
-            style={{
-              marginLeft: 20,
-              paddingLeft: 10,
-              borderLeftWidth: 1.5,
-              borderLeftColor: colors.border,
-            }}
-          >
-            {groupProcessUnits(tab.processes, sortMode).map((unit) =>
-              renderProcessUnit(unit, {
-                projectName: ws.projectName,
-                workspaceName: ws.workspaceName,
-                workspaceId: tab.workspaceId,
-                sessionTitle: tab.title,
-                sessionKind: tab.kind,
-                isLingering: false,
-              }),
-            )}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-
-  function renderWorkspaceRow(
-    ws: WorkspaceProcessGroup,
-    isFirstWorkspace: boolean,
-    hasTopDivider: boolean,
-  ) {
-    if (ws.tabs.length === 1) {
-      return renderExpandableTab(ws.tabs[0]!, ws, { asWorkspaceRow: true, hasTopDivider });
-    }
-
-    const isExpanded =
-      expandedWorkspaces[ws.workspaceId] ??
-      (isFirstWorkspace || scope.kind === "workspace" || scope.kind === "session");
-    return (
-      <View
-        key={`ws-${ws.workspaceId}`}
-        style={{
-          ...(hasTopDivider
-            ? { borderTopWidth: 1, borderTopColor: colors.border, marginTop: 6, paddingTop: 10 }
-            : {}),
-          gap: 4,
-        }}
-      >
-        <Pressable
-          accessibilityRole="button"
-          onPress={() =>
-            setExpandedWorkspaces((prev) => ({ ...prev, [ws.workspaceId]: !isExpanded }))
-          }
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
-            <Icon
-              name={isExpanded ? "ChevronDown" : "ChevronRight"}
-              size={14}
-              color={colors.foregroundMuted}
-            />
-            <Icon name="Layers" size={14} color={colors.foregroundMuted} />
-            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-              <Text
-                numberOfLines={1}
-                style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}
-              >
-                {ws.workspaceName}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: ws.staleCount > 0 ? colors.statusWarning : colors.foregroundMuted,
-                  fontSize: 11,
-                }}
-              >
-                {pluralize(ws.tabs.length, "tab", "tabs")}
-                {ws.staleCount > 0 ? `, ${ws.staleCount} idle` : ""}
-              </Text>
-            </View>
-          </View>
-
-          <MetricColumns
-            memory={formatMemory(ws.rssKb)}
-            cpu={formatCpu(ws.cpuPercent)}
-            compact={compact}
-            colors={colors}
-          />
-        </Pressable>
-
-        {isExpanded && ws.tabs.length > 0 ? (
-          <View
-            style={{
-              marginLeft: 20,
-              paddingLeft: 10,
-              borderLeftWidth: 1.5,
-              borderLeftColor: colors.border,
-            }}
-          >
-            {ws.tabs.map((tab) => renderExpandableTab(tab, ws))}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-
-  function renderProjectGroup(group: ProjectGroup, groupIndex: number) {
-    const hasProjectTab = Boolean(group.projectName);
-    const canFilterProject =
-      Boolean(group.projectName) &&
-      !(scope.kind === "project" && scope.projectName === group.projectName);
-    const containsHover =
-      hoveredProcKey !== null &&
-      group.workspaces.some((ws) =>
-        ws.tabs.some((tab) =>
-          tab.processes.some((p) => `${p.pid}:${p.startedAtMs}` === hoveredProcKey),
-        ),
-      );
-    return (
-      <View key={`proj-${group.key}`} style={{ zIndex: containsHover ? 30 : 1 }}>
-        {hasProjectTab ? (
-          <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Filter to project ${group.projectName}`}
-              disabled={!canFilterProject}
-              onPress={() => {
-                if (group.projectName) {
-                  setScope({ kind: "project", projectName: group.projectName });
-                  setScopeMenuOpen(false);
-                }
-              }}
-            >
-              {({ pressed }) => (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    backgroundColor: colors.surface1,
-                    borderTopWidth: 1,
-                    borderLeftWidth: 1,
-                    borderRightWidth: 1,
-                    borderColor: colors.border,
-                    borderTopLeftRadius: 7,
-                    borderTopRightRadius: 7,
-                    paddingHorizontal: 10,
-                    paddingTop: 4,
-                    paddingBottom: 4,
-                    marginBottom: -1,
-                    zIndex: 1,
-                    opacity: pressed && canFilterProject ? 0.72 : 1,
-                  }}
-                >
-                  <Icon name="FolderGit2" size={12} color={colors.foregroundMuted} />
-                  <Text
-                    numberOfLines={1}
-                    style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}
-                  >
-                    {group.projectName}
-                  </Text>
-                </View>
-              )}
-            </Pressable>
-          </View>
-        ) : null}
-
-        <View
-          style={{
-            borderWidth: 1,
-            borderColor: colors.border,
-            borderTopLeftRadius: hasProjectTab ? 0 : 8,
-            borderTopRightRadius: 8,
-            borderBottomLeftRadius: 8,
-            borderBottomRightRadius: 8,
-            backgroundColor: colors.surface1,
-            paddingHorizontal: 12,
-            paddingVertical: 10,
-          }}
-        >
-          {group.workspaces.map((ws, wsIndex) =>
-            renderWorkspaceRow(ws, groupIndex === 0 && wsIndex === 0, wsIndex > 0),
-          )}
-        </View>
-      </View>
-    );
-  }
+  const handleSelectProjectScope = useCallback((projectName: string) => {
+    setScope({ kind: "project", projectName });
+    setScopeMenuOpen(false);
+    setStopMenuOpen(false);
+  }, []);
 
   const totalActiveWorkspaces = scoped?.activeWorkspaces.length ?? 0;
   const isScoped = scope.kind !== "all";
@@ -1152,7 +416,22 @@ function SessionProcessesBody({
   };
 
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
+    <View style={{ flex: 1, minHeight: 0, position: "relative", backgroundColor: colors.surface0 }}>
+      {scopeMenuOpen ? (
+        <Pressable
+          accessible={false}
+          onPress={() => setScopeMenuOpen(false)}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 25,
+          }}
+        />
+      ) : null}
+
       <View
         style={{
           flexDirection: "row",
@@ -1181,7 +460,11 @@ function SessionProcessesBody({
             <QuietButton
               label={`${stopVerb} idle (${bulkIdleProcesses.length})`}
               colors={colors}
-              onPress={() => setConfirmStopIdleOpen(true)}
+              onPress={() => {
+                setScopeMenuOpen(false);
+                setStopMenuOpen(false);
+                setConfirmStopIdleOpen(true);
+              }}
             />
           ) : null}
 
@@ -1203,7 +486,11 @@ function SessionProcessesBody({
                   key={mode}
                   accessibilityRole="button"
                   accessibilityLabel={`Sort by ${label}`}
-                  onPress={() => setSortMode(mode)}
+                  onPress={() => {
+                    setScopeMenuOpen(false);
+                    setStopMenuOpen(false);
+                    setSortMode(mode);
+                  }}
                 >
                   <View
                     style={{
@@ -1266,11 +553,14 @@ function SessionProcessesBody({
             zIndex: scopeMenuOpen ? 35 : 5,
           }}
         >
-          <View style={{ position: "relative", flexShrink: 1, maxWidth: 260 }}>
+          <View style={{ position: "relative", flexShrink: 1, maxWidth: compact ? 240 : 260 }}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`Filter scope: ${scopeLabel.primary}`}
-              onPress={() => setScopeMenuOpen((prev) => !prev)}
+              onPress={() => {
+                setStopMenuOpen(false);
+                setScopeMenuOpen((prev) => !prev);
+              }}
             >
               {({ pressed }) => (
                 <View
@@ -1320,8 +610,8 @@ function SessionProcessesBody({
                   position: "absolute",
                   top: 28,
                   left: 0,
-                  width: 340,
-                  maxWidth: 380,
+                  width: compact ? 260 : 340,
+                  maxWidth: compact ? 280 : 380,
                   maxHeight: 320,
                   borderRadius: 8,
                   borderWidth: 1,
@@ -1422,6 +712,7 @@ function SessionProcessesBody({
               onPress={() => {
                 setScope({ kind: "all" });
                 setScopeMenuOpen(false);
+                setStopMenuOpen(false);
               }}
             >
               {({ pressed }) => (
@@ -1463,9 +754,24 @@ function SessionProcessesBody({
               : "No session processes are running."}
           </Text>
         ) : (
-          <View style={{ gap: 18 }}>
+          <View style={{ gap: 18, position: "relative" }}>
+            {stopMenuOpen ? (
+              <Pressable
+                accessible={false}
+                onPress={() => setStopMenuOpen(false)}
+                style={{
+                  position: "absolute",
+                  top: -20,
+                  left: -20,
+                  right: -20,
+                  bottom: -20,
+                  zIndex: 15,
+                }}
+              />
+            ) : null}
+
             {sortedLingering.length > 0 ? (
-              <View style={{ gap: 8, zIndex: 10 }}>
+              <View style={{ gap: 8, ...(stopMenuOpen ? { zIndex: 30 } : {}) }}>
                 <View
                   style={{
                     flexDirection: "row",
@@ -1487,43 +793,11 @@ function SessionProcessesBody({
                       >
                         Residual Processes
                       </Text>
-                      <View style={{ position: "relative" }}>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Processes that outlive their agents"
-                          onHoverIn={() => setResidualInfoOpen(true)}
-                          onHoverOut={() => setResidualInfoOpen(false)}
-                          onPress={() => setResidualInfoOpen((prev) => !prev)}
-                          style={{ padding: 2 }}
-                        >
-                          <Icon name="Info" size={12} color={colors.foregroundMuted} />
-                        </Pressable>
-                        {residualInfoOpen ? (
-                          <View
-                            pointerEvents="none"
-                            style={{
-                              position: "absolute",
-                              top: 20,
-                              left: 0,
-                              minWidth: 215,
-                              paddingHorizontal: 9,
-                              paddingVertical: 6,
-                              borderRadius: 6,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              backgroundColor: colors.surface1,
-                              zIndex: 40,
-                            }}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={{ color: colors.foregroundMuted, fontSize: 11 }}
-                            >
-                              Processes that outlive their agents
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
+                      <InfoTooltip
+                        tooltip="Processes that outlive their agents"
+                        minWidth={215}
+                        colors={colors}
+                      />
                     </View>
                     <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
                       {pluralize(scoped.lingeringProcessCount, "process", "processes")},{" "}
@@ -1535,7 +809,10 @@ function SessionProcessesBody({
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Stop all options"
-                      onPress={() => setStopMenuOpen((prev) => !prev)}
+                      onPress={() => {
+                        setScopeMenuOpen(false);
+                        setStopMenuOpen((prev) => !prev);
+                      }}
                     >
                       {({ pressed }) => (
                         <View
@@ -1583,7 +860,7 @@ function SessionProcessesBody({
                           borderColor: colors.border,
                           backgroundColor: colors.surface1,
                           overflow: "hidden",
-                          zIndex: 30,
+                          zIndex: 35,
                         }}
                       >
                         <Pressable
@@ -1685,7 +962,34 @@ function SessionProcessesBody({
                     ) : null}
                   </View>
                 </View>
-                {sortedLingering.map((s) => renderSessionCard(s, false))}
+
+                {sortedLingering.map((session) => {
+                  const defaultExpanded =
+                    (scope.kind === "session" &&
+                      (session.id === scope.sessionId || session.agentId === scope.sessionId)) ||
+                    (scope.kind === "workspace" && session.workspaceId === scope.workspaceId);
+                  const expanded = expandedLingering[session.id] ?? defaultExpanded;
+                  return (
+                    <SessionCard
+                      key={`session-${session.id}`}
+                      session={session}
+                      isUnknown={false}
+                      sortMode={sortMode}
+                      isExpanded={expanded}
+                      expandedUnits={expandedUnits}
+                      stoppingPids={stoppingPids}
+                      investigatingKey={investigatingKey}
+                      compact={compact}
+                      stopVerb={stopVerb}
+                      colors={colors}
+                      onToggleExpand={(id) => handleToggleLingering(id, expanded)}
+                      onToggleUnit={handleToggleUnit}
+                      onSelectDetail={setDetailTarget}
+                      onInvestigate={openInvestigateConfirm}
+                      onStop={(req) => void handleStop(req)}
+                    />
+                  );
+                })}
               </View>
             ) : null}
 
@@ -1711,7 +1015,31 @@ function SessionProcessesBody({
                   </Text>
                   <MetricColumns memory="Memory" cpu="CPU" header compact={compact} colors={colors} />
                 </View>
-                {projectGroups.map(renderProjectGroup)}
+                {projectGroups.map((group, groupIndex) => (
+                  <ProjectGroupCard
+                    key={`proj-${group.key}`}
+                    group={group}
+                    groupIndex={groupIndex}
+                    scope={scope}
+                    expandedWorkspaces={expandedWorkspaces}
+                    expandedTabs={expandedTabs}
+                    expandedUnits={expandedUnits}
+                    sortMode={sortMode}
+                    stoppingPids={stoppingPids}
+                    investigatingKey={investigatingKey}
+                    compact={compact}
+                    stopVerb={stopVerb}
+                    colors={colors}
+                    onSelectProjectScope={handleSelectProjectScope}
+                    onToggleWorkspace={handleToggleWorkspace}
+                    onToggleTab={handleToggleTab}
+                    onToggleUnit={handleToggleUnit}
+                    onOpenAgent={(agentId) => void handleOpenAgent(agentId)}
+                    onSelectDetail={setDetailTarget}
+                    onInvestigate={openInvestigateConfirm}
+                    onStop={(req) => void handleStop(req)}
+                  />
+                ))}
               </View>
             ) : null}
 
@@ -1724,7 +1052,33 @@ function SessionProcessesBody({
                     Unrecognized sessions ({sortedUnknown.length})
                   </Text>
                 </View>
-                {sortedUnknown.map((s) => renderSessionCard(s, true))}
+                {sortedUnknown.map((session) => {
+                  const defaultExpanded =
+                    (scope.kind === "session" &&
+                      (session.id === scope.sessionId || session.agentId === scope.sessionId)) ||
+                    (scope.kind === "workspace" && session.workspaceId === scope.workspaceId);
+                  const expanded = expandedLingering[session.id] ?? defaultExpanded;
+                  return (
+                    <SessionCard
+                      key={`session-${session.id}`}
+                      session={session}
+                      isUnknown
+                      sortMode={sortMode}
+                      isExpanded={expanded}
+                      expandedUnits={expandedUnits}
+                      stoppingPids={stoppingPids}
+                      investigatingKey={investigatingKey}
+                      compact={compact}
+                      stopVerb={stopVerb}
+                      colors={colors}
+                      onToggleExpand={(id) => handleToggleLingering(id, expanded)}
+                      onToggleUnit={handleToggleUnit}
+                      onSelectDetail={setDetailTarget}
+                      onInvestigate={openInvestigateConfirm}
+                      onStop={(req) => void handleStop(req)}
+                    />
+                  );
+                })}
               </View>
             ) : null}
           </View>
@@ -1772,11 +1126,12 @@ function SessionProcessesBody({
         target={confirmTarget}
         selectedProvider={selectedProvider}
         modelPickerOpen={modelPickerOpen}
-        loadingOptions={loadingOptions}
+        loadingOptions={optionsQuery.isFetching}
         investigating={investigatingKey !== null}
         investigatorOptions={investigatorOptions}
         colors={colors}
         onSelectProvider={(val) => {
+          userSelectedProviderRef.current = true;
           setSelectedProvider(val);
           setModelPickerOpen(false);
         }}
@@ -1897,11 +1252,17 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
 }: PluginWorkspaceRowBadgeItemProps) {
   const settings = useSettings(hogwatcherSettings);
   const showUsage =
-    settings.status === "ready" ? settings.values.showWorkspaceMemoryBadge : true;
+    settings.status === "ready"
+      ? settings.values.showWorkspaceMemoryBadge
+      : DEFAULT_HOGWATCHER_SETTINGS.showWorkspaceMemoryBadge;
   const minMemoryMb =
-    settings.status === "ready" ? settings.values.workspaceBadgeMinMemoryMb : 50;
+    settings.status === "ready"
+      ? settings.values.workspaceBadgeMinMemoryMb
+      : DEFAULT_HOGWATCHER_SETTINGS.workspaceBadgeMinMemoryMb;
   const minCpuPercent =
-    settings.status === "ready" ? settings.values.workspaceBadgeMinCpuPercent : 10;
+    settings.status === "ready"
+      ? settings.values.workspaceBadgeMinCpuPercent
+      : DEFAULT_HOGWATCHER_SETTINGS.workspaceBadgeMinCpuPercent;
   const badge = useWorkspaceBadgeSummary(workspaceId, {
     showUsage,
     minMemoryMb,

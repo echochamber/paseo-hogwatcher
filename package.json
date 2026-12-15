@@ -17,7 +17,8 @@
     "client/",
     "server/",
     "!server/**/*.test.ts",
-    "shared/"
+    "shared/",
+    "!shared/**/*.test.ts"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",

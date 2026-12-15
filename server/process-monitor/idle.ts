@@ -1,4 +1,4 @@
-import { formatCompactDuration } from "../../shared/format";
+import { formatCompactDuration, roundCpu } from "../../shared/format";
 import { normalizeExecutableName, tokenizeCommandLine } from "../platform/paths";
 import type { ObservedProcess } from "../platform/types";
 import { sameProcessIdentity } from "./attribution";
@@ -248,8 +248,4 @@ export class ProcessActivityTracker {
 
     return { cpuPercent, stale: false, staleLabel: null };
   }
-}
-
-export function roundCpu(value: number): number {
-  return Math.round(value * 10) / 10;
 }

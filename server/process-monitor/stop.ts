@@ -59,9 +59,11 @@ export async function executeStop(params: {
     let depth = 0;
     let cursor = snapshot.processByPid.get(pid)?.item.ppid ?? 0;
     const seen = new Set<number>([pid]);
-    while (cursor > 1 && targetPidSet.has(cursor) && !seen.has(cursor) && depth < 16) {
+    for (let steps = 0; steps < 32 && cursor > 1 && !seen.has(cursor); steps += 1) {
       seen.add(cursor);
-      depth += 1;
+      if (targetPidSet.has(cursor)) {
+        depth += 1;
+      }
       cursor = snapshot.processByPid.get(cursor)?.item.ppid ?? 0;
     }
     depthCache.set(pid, depth);

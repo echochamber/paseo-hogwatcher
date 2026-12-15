@@ -56,7 +56,6 @@ export function scoreReapCandidate(
   if (proc.listeningPorts.length > 0) {
     reasons.push(`listening ${proc.listeningPorts.join(",")}`);
   }
-  // 1 point per 100 MB of RSS, capped at 40.
   score += Math.min(40, Math.round(proc.rssKb / (100 * 1024)));
   return { score, reasons };
 }
@@ -87,9 +86,44 @@ export function createHogwatcherAgentTool(snapshots: SnapshotService): AgentTool
         };
       }
 
+      const summaryLine = `Totals: ${data.totalProcessCount} processes, ${formatMemory(data.totalRssKb)}, ${data.totalCpuPercent}% CPU (${data.lingeringProcessCount} residual / ${formatMemory(data.lingeringRssKb)}, ${data.staleProcessCount} idle/stuck).`;
+      const totalsPayload = {
+        processCount: data.totalProcessCount,
+        rssKb: data.totalRssKb,
+        cpuPercent: data.totalCpuPercent,
+        lingeringProcessCount: data.lingeringProcessCount,
+        lingeringRssKb: data.lingeringRssKb,
+        staleProcessCount: data.staleProcessCount,
+      };
+
+      const explicitWorkspaceId = input.workspaceId?.trim() || undefined;
+      if (input.view === "workspace" && !explicitWorkspaceId && !agent.workspaceId) {
+        return {
+          text: `${summaryLine}\nYour current session is not attached to a workspace. Pass view='all' or workspaceId to inspect other workspaces.`,
+          structuredContent: {
+            capturedAt: data.capturedAt,
+            view: input.view,
+            capabilities: data.capabilities,
+            totals: totalsPayload,
+            matchedCount: 0,
+            processes: [],
+          },
+        };
+      }
+
       const targetWorkspaceId =
-        input.workspaceId ??
-        (input.view === "workspace" ? (agent.workspaceId ?? undefined) : undefined);
+        explicitWorkspaceId ?? (input.view === "workspace" ? agent.workspaceId ?? undefined : undefined);
+
+      const workspaceMetaById = new Map<
+        string,
+        { workspaceName: string; projectName: string | null }
+      >();
+      for (const ws of data.activeWorkspaces) {
+        workspaceMetaById.set(ws.workspaceId, {
+          workspaceName: ws.workspaceName,
+          projectName: ws.projectName,
+        });
+      }
 
       const rows: ProcessSummaryRow[] = [];
       const pushGroup = (
@@ -128,10 +162,22 @@ export function createHogwatcherAgentTool(snapshots: SnapshotService): AgentTool
 
       for (const session of data.lingeringSessions) {
         if (targetWorkspaceId && session.workspaceId !== targetWorkspaceId) continue;
+        const wsMeta = session.workspaceId ? workspaceMetaById.get(session.workspaceId) : undefined;
         pushGroup(session.processes, {
           lingering: true,
-          workspaceName: null,
-          projectName: null,
+          workspaceName: wsMeta?.workspaceName ?? null,
+          projectName: wsMeta?.projectName ?? null,
+          sessionTitle: session.title,
+        });
+      }
+
+      for (const session of data.unknownSessions) {
+        if (targetWorkspaceId && session.workspaceId !== targetWorkspaceId) continue;
+        const wsMeta = session.workspaceId ? workspaceMetaById.get(session.workspaceId) : undefined;
+        pushGroup(session.processes, {
+          lingering: false,
+          workspaceName: wsMeta?.workspaceName ?? null,
+          projectName: wsMeta?.projectName ?? null,
           sessionTitle: session.title,
         });
       }
@@ -163,7 +209,6 @@ export function createHogwatcherAgentTool(snapshots: SnapshotService): AgentTool
       });
 
       const shown = filtered.slice(0, input.limit);
-      const summaryLine = `Totals: ${data.totalProcessCount} processes, ${formatMemory(data.totalRssKb)}, ${data.totalCpuPercent}% CPU (${data.lingeringProcessCount} residual / ${formatMemory(data.lingeringRssKb)}, ${data.staleProcessCount} idle/stuck).`;
 
       const textLines: string[] = [summaryLine];
       if (shown.length === 0) {
@@ -187,14 +232,7 @@ export function createHogwatcherAgentTool(snapshots: SnapshotService): AgentTool
           capturedAt: data.capturedAt,
           view: input.view,
           capabilities: data.capabilities,
-          totals: {
-            processCount: data.totalProcessCount,
-            rssKb: data.totalRssKb,
-            cpuPercent: data.totalCpuPercent,
-            lingeringProcessCount: data.lingeringProcessCount,
-            lingeringRssKb: data.lingeringRssKb,
-            staleProcessCount: data.staleProcessCount,
-          },
+          totals: totalsPayload,
           matchedCount: filtered.length,
           processes: shown,
         },

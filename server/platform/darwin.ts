@@ -2,7 +2,8 @@ import { stat } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { execCommand } from "@getpaseo/plugin/server";
 import type { ProcessRef, ProcessStateFlag } from "../../shared/process-monitor";
-import { summarizeCommandLine } from "./paths";
+import { summarizeCommandLine, tokenizeCommandLine } from "./paths";
+import { classifyPosixStateFlag, stopPosixProcess } from "./posix";
 import type {
   ObservedProcess,
   ProcessExtraDetails,
@@ -15,6 +16,17 @@ const C_LOCALE_ENV: NodeJS.ProcessEnv = {
   LC_ALL: "C",
   LC_NUMERIC: "C",
 };
+
+const LSTART_PREFIX_RE =
+  /^((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/;
+
+export function extractDarwinExecutable(commandLine: string): string {
+  const appMatch = commandLine.match(/^(.+?\.app\/Contents\/MacOS\/.+?)(?=\s+-|\s+\/|\s*$)/);
+  if (appMatch) {
+    return appMatch[1]!.trim();
+  }
+  return tokenizeCommandLine(commandLine)[0] || commandLine.split(/\s+/)[0] || commandLine;
+}
 
 export function parsePsDuration(raw: string): number {
   const trimmed = raw.trim();
@@ -36,15 +48,6 @@ export function parsePsDuration(raw: string): number {
   return days * 86400 + (parts[0] ?? 0);
 }
 
-/** Case-sensitive: uppercase T is job-control stop; lowercase t (debugger trace stop) is excluded. */
-export function classifyPosixStateFlag(state: string): ProcessStateFlag | null {
-  const lead = state.charAt(0);
-  if (lead === "T") return "stopped";
-  if (lead === "Z") return "zombie";
-  if (lead === "U" || lead === "D") return "uninterruptible";
-  return null;
-}
-
 export interface ParsedPsRow {
   pid: number;
   ppid: number;
@@ -55,6 +58,7 @@ export interface ParsedPsRow {
   cpuTimeMs: number;
   state: string;
   stateFlag: ProcessStateFlag | null;
+  startedAtMs: number | null;
   commandLine: string;
 }
 
@@ -72,7 +76,17 @@ export function parseDarwinPsOutput(stdout: string): Map<number, ParsedPsRow> {
     const elapsed = match[5]!;
     const cpuTimeRaw = match[6]!;
     const state = match[7]!;
-    const commandLine = match[8]!.trim();
+    const tail = match[8]!.trim();
+    let startedAtMs: number | null = null;
+    let commandLine = tail;
+    const lstartMatch = tail.match(LSTART_PREFIX_RE);
+    if (lstartMatch) {
+      const parsedMs = Date.parse(lstartMatch[1]!);
+      if (Number.isFinite(parsedMs) && parsedMs > 0) {
+        startedAtMs = parsedMs;
+        commandLine = lstartMatch[2]!.trim();
+      }
+    }
     if (!Number.isFinite(pid) || pid <= 0) continue;
     map.set(pid, {
       pid,
@@ -84,6 +98,7 @@ export function parseDarwinPsOutput(stdout: string): Map<number, ParsedPsRow> {
       cpuTimeMs: Math.round(parsePsDuration(cpuTimeRaw) * 1000),
       state,
       stateFlag: classifyPosixStateFlag(state),
+      startedAtMs,
       commandLine,
     });
   }
@@ -113,15 +128,17 @@ export function parseDarwinPsEnvOutput(
     if (!Number.isFinite(pid) || pid <= 0) continue;
     const rest = line.slice(spaceIdx + 1);
     const knownCmd = commandByPid.get(pid)?.commandLine ?? "";
-    let envSlice = rest;
-    if (knownCmd.length > 0 && rest.startsWith(knownCmd)) {
+    if (!knownCmd) continue;
+    let envSlice: string | null = null;
+    if (rest.startsWith(knownCmd)) {
       envSlice = rest.slice(knownCmd.length);
-    } else if (knownCmd.length > 0) {
+    } else {
       const idx = rest.indexOf(knownCmd);
       if (idx !== -1) {
         envSlice = rest.slice(idx + knownCmd.length);
       }
     }
+    if (envSlice === null) continue;
     const agentMatch = envSlice.match(/(?:^|\s)PASEO_AGENT_ID=([^\s]+)/);
     const wsMatch = envSlice.match(/(?:^|\s)PASEO_WORKSPACE_ID=([^\s]+)/);
     const xpcMatch = envSlice.match(/(?:^|\s)XPC_SERVICE_NAME=([^\s]+)/);
@@ -200,45 +217,6 @@ async function execAllowingNonZeroStdout(
   }
 }
 
-export async function stopPosixProcess(
-  pid: number,
-  stateFlag: ProcessStateFlag | null,
-): Promise<StopResult> {
-  if (stateFlag === "zombie") {
-    return { outcome: "failed", error: "Process is already a zombie waiting on its parent." };
-  }
-  try {
-    process.kill(pid, "SIGTERM");
-    if (stateFlag === "stopped") {
-      // Stopped (SIGSTOP) processes defer SIGTERM until resumed.
-      try {
-        process.kill(pid, "SIGCONT");
-      } catch {
-        // Process may already have exited.
-      }
-    }
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ESRCH") return { outcome: "gone" };
-    return {
-      outcome: "failed",
-      error: err instanceof Error ? err.message : "Could not signal process.",
-    };
-  }
-
-  for (let attempt = 0; attempt < 7; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    try {
-      process.kill(pid, 0);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ESRCH") return { outcome: "stopped" };
-      return { outcome: "stopped" };
-    }
-  }
-  return { outcome: "still_running" };
-}
-
 function getNumericUidOrUser(): string {
   if (typeof process.getuid === "function") {
     return String(process.getuid());
@@ -266,7 +244,7 @@ export function createDarwinInspector(): ProcessInspector {
       const [statsOut, envOut, cwdOut] = await Promise.all([
         execCommand(
           "ps",
-          ["-u", uid, "-o", "pid=,ppid=,pcpu=,rss=,etime=,time=,state=,command="],
+          ["-u", uid, "-o", "pid=,ppid=,pcpu=,rss=,etime=,time=,state=,lstart=,command="],
           { env: C_LOCALE_ENV, maxBuffer: 32 * 1024 * 1024, timeout: 6000 },
         ).then((r) => r.stdout),
         execAllowingNonZeroStdout(
@@ -291,16 +269,17 @@ export function createDarwinInspector(): ProcessInspector {
       for (const row of stats.values()) {
         const cwd = cwds.get(row.pid)?.[0] ?? null;
         const envInfo = envs.get(row.pid);
-        const startedAtMs = Math.max(0, Math.round((nowMs - row.elapsedSeconds * 1000) / 1000) * 1000);
-        const firstToken = row.commandLine.split(/\s+/)[0] || row.commandLine;
+        const startedAtMs =
+          row.startedAtMs ?? Math.max(0, Math.round((nowMs - row.elapsedSeconds * 1000) / 1000) * 1000);
+        const executable = extractDarwinExecutable(row.commandLine);
         results.push({
           pid: row.pid,
           ppid: row.ppid,
           startedAtMs,
           orphaned: row.ppid <= 1 || !stats.has(row.ppid),
-          executable: firstToken,
+          executable,
           commandLine: row.commandLine,
-          displayCommand: summarizeCommandLine(firstToken, row.commandLine),
+          displayCommand: summarizeCommandLine(executable, row.commandLine),
           rssKb: row.rssKb,
           elapsed: row.elapsed,
           elapsedSeconds: row.elapsedSeconds,
@@ -346,6 +325,8 @@ export function createDarwinInspector(): ProcessInspector {
         if (line.startsWith("p")) {
           const pid = Number(line.slice(1));
           currentPid = Number.isFinite(pid) && pid > 0 ? pid : null;
+          currentType = null;
+        } else if (line.startsWith("f")) {
           currentType = null;
         } else if (line.startsWith("t")) {
           currentType = line.slice(1).trim();

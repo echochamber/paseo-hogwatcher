@@ -1,6 +1,6 @@
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  DEFAULT_EXEMPT_PATTERNS,
+  DEFAULT_HOGWATCHER_SETTINGS,
   hogwatcherSettings,
   processInvestigateRpc,
   processInvestigatorOptionsRpc,
@@ -20,19 +20,7 @@ export function registerProcessMonitor(server: PluginServerContext) {
   async function readCurrentSettings() {
     const state = await settings.read();
     if (state.status === "ready") return state.values;
-    return {
-      provider: "",
-      modeId: "",
-      thinkingOptionId: "medium",
-      extraInstructions: "",
-      ignorePatterns: "",
-      allowStalePatterns: DEFAULT_EXEMPT_PATTERNS,
-      staleIdleMinutes: 60,
-      showWorkspaceMemoryBadge: true,
-      workspaceBadgeMinMemoryMb: 50,
-      workspaceBadgeMinCpuPercent: 10,
-      enableAgentTool: false,
-    };
+    return DEFAULT_HOGWATCHER_SETTINGS;
   }
 
   const snapshots = new SnapshotService(inspector, readCurrentSettings);
@@ -104,10 +92,6 @@ export function registerProcessMonitor(server: PluginServerContext) {
   );
 
   return {
-    async getSnapshot(paseo: PluginHandlerContext["paseo"], forceRefresh = false) {
-      const { data } = await snapshots.getSnapshot(paseo, forceRefresh);
-      return data;
-    },
     async dispose() {
       unsubSettings();
       removeArchiveHook();

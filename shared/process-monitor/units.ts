@@ -1,3 +1,4 @@
+import { compareByMetric, formatPort, roundCpu, tokenizeCommandLine } from "../format";
 import type { ProcessItem, ProcessRef } from "./index";
 
 export interface ProcessUnit {
@@ -5,7 +6,6 @@ export interface ProcessUnit {
   root: ProcessItem;
   /** All processes in top-down order (parents before children) for safe tree-aware Stop. */
   stopTargets: ProcessRef[];
-  /** All processes in this unit (length === 1 for standalone rows, >= 2 for collapsible tree units). */
   processes: ProcessItem[];
   rssKb: number;
   cpuPercent: number;
@@ -22,19 +22,10 @@ export interface WhitelistChoice {
   hint?: string;
 }
 
-function roundCpu(value: number): number {
-  return Math.round(value * 10) / 10;
-}
-
-function normalizePortDisplay(port: string): string {
-  const clean = port.trim().replace(/^:+/, "");
-  return clean ? `:${clean}` : "";
-}
-
 export function collectUniquePorts(ports: Iterable<string>): string[] {
   const set = new Set<string>();
   for (const raw of ports) {
-    const formatted = normalizePortDisplay(raw);
+    const formatted = formatPort(raw);
     if (formatted) set.add(formatted);
   }
   return [...set].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
@@ -80,18 +71,12 @@ export function groupProcessUnits(
     }
   }
 
-  const cmp =
-    sortMode === "cpu"
-      ? (a: { cpuPercent: number; rssKb: number }, b: { cpuPercent: number; rssKb: number }) =>
-          b.cpuPercent - a.cpuPercent || b.rssKb - a.rssKb
-      : (a: { rssKb: number; cpuPercent: number }, b: { rssKb: number; cpuPercent: number }) =>
-          b.rssKb - a.rssKb || b.cpuPercent - a.cpuPercent;
+  const cmp = compareByMetric(sortMode);
 
   const visited = new Set<number>();
   const units: ProcessUnit[] = [];
 
   function buildUnit(root: ProcessItem): ProcessUnit {
-    // BFS top-down so stopTargets always signals parents before children.
     const topDown: ProcessItem[] = [];
     const queue: ProcessItem[] = [root];
     visited.add(root.pid);
@@ -132,7 +117,9 @@ export function groupProcessUnits(
     return {
       key: `${root.pid}:${root.startedAtMs}`,
       root,
-      stopTargets: topDown.map((p) => ({ pid: p.pid, startedAtMs: p.startedAtMs })),
+      stopTargets: topDown
+        .filter((p) => p.stateFlag !== "zombie")
+        .map((p) => ({ pid: p.pid, startedAtMs: p.startedAtMs })),
       processes: displayProcs,
       rssKb,
       cpuPercent: roundCpu(cpuPercent),
@@ -194,7 +181,7 @@ function extractCommandAndFolder(proc: ProcessItem): {
   folderPattern: string | null;
 } {
   const full = (proc.fullCommand || proc.command || "").trim();
-  const tokens = full.split(/\s+/).filter(Boolean);
+  const tokens = tokenizeCommandLine(full);
 
   // Prefer a meaningful script/app path token (skipping runtime binary paths like /usr/bin/node).
   let scriptPath: string | null = null;
@@ -209,12 +196,17 @@ function extractCommandAndFolder(proc: ProcessItem): {
 
   if (scriptPath) {
     const parts = scriptPath.split("/").filter(Boolean);
-    // Find a recognizable project/folder segment (skipping leading generic directories).
     let folderIdx = -1;
     for (let i = 0; i < parts.length - 1; i += 1) {
       const seg = parts[i]!;
       const lower = seg.toLowerCase();
-      if (i > 0 && parts[i - 1]!.toLowerCase() === "users") continue;
+      if (/^[a-z]:$/.test(lower)) continue;
+      if (
+        i > 0 &&
+        (parts[i - 1]!.toLowerCase() === "users" || parts[i - 1]!.toLowerCase() === "home")
+      ) {
+        continue;
+      }
       if (GENERIC_PATH_SEGMENTS.has(lower)) continue;
       if (lower.startsWith(".")) continue;
       folderIdx = i;
@@ -223,15 +215,20 @@ function extractCommandAndFolder(proc: ProcessItem): {
     if (folderIdx >= 0) {
       const folderPattern = parts[folderIdx]!;
       const tail = parts.slice(folderIdx).join("/");
-      const commandPattern =
-        tail.length <= 72 ? tail : `${folderPattern}/${parts.slice(-2).join("/")}`;
+      let commandPattern = tail;
+      if (tail.length > 72) {
+        let start = parts.length - 1;
+        while (start > folderIdx && parts.slice(start - 1).join("/").length <= 72) {
+          start -= 1;
+        }
+        commandPattern = parts.slice(start).join("/");
+      }
       return { commandPattern, folderPattern };
     }
   }
 
-  // Fall back to the concise display command (first 2 meaningful tokens).
   const display = proc.command.trim();
-  const displayTokens = display.split(/\s+/).filter(Boolean);
+  const displayTokens = tokenizeCommandLine(display);
   const commandPattern = displayTokens.slice(0, 2).join(" ") || display;
   const base = displayTokens[0]?.replace(/^.*\//, "") ?? "";
   const folderPattern =
@@ -242,9 +239,6 @@ function extractCommandAndFolder(proc: ProcessItem): {
   return { commandPattern, folderPattern };
 }
 
-/**
- * Builds 1-3 concrete, human-readable whitelist rule options for a process.
- */
 export function buildWhitelistChoices(
   proc: ProcessItem,
   extraPorts?: readonly string[],

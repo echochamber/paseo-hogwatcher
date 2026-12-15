@@ -122,6 +122,11 @@ export const hogwatcherSettings = defineSettings({
   }),
 });
 
+export type HogwatcherSettingsValues = z.infer<typeof hogwatcherSettings.schema>;
+
+export const DEFAULT_HOGWATCHER_SETTINGS: HogwatcherSettingsValues =
+  hogwatcherSettings.schema.parse({});
+
 export const processSnapshotRpc = defineRpc({
   name: "process-monitor.snapshot",
   input: z.object({

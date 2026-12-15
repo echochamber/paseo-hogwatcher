@@ -201,11 +201,11 @@ export async function spawnInvestigatorAgent(params: {
       : config.provider;
   const provider = await resolveProvider(preferred, paseo);
 
-  // Only apply saved modeId/thinkingOptionId if the chosen provider matches the configured provider
-  // (or no provider was configured yet), avoiding invalid cross-provider mode IDs.
-  const sameProviderAsDefault =
-    !config.provider.trim() ||
-    providerPrefix(provider) === providerPrefix(config.provider);
+  const hasConfiguredProvider = config.provider.trim().length > 0;
+  const hasOverrideProvider = Boolean(requestedProvider && requestedProvider.trim().length > 0);
+  const sameProviderAsDefault = hasConfiguredProvider
+    ? providerPrefix(provider) === providerPrefix(config.provider)
+    : !hasOverrideProvider;
 
   const inspectHint =
     snapshot.data.capabilities.platform === "win32"
@@ -247,7 +247,7 @@ export async function spawnInvestigatorAgent(params: {
       },
       null,
       2,
-    ),
+    ).replace(/</g, "\\u003c"),
     "</process-metadata>",
   ];
 
