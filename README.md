@@ -15,7 +15,9 @@ Requires Paseo `>=0.20.2` on macOS or Linux.
 paseo plugin add git:echochamber/paseo-hogwatcher --ref main   # Install the latest release from GitHub
 ```
 
-![Hogwatcher Processes modal](assets/screenshot-annotated-en.png)
+![Hogwatcher Processes modal: residual processes, session jump, and idle alerts](assets/screenshot-annotated-en.png)
+
+![Hogwatcher Processes modal: process groups and inline actions](assets/screenshot-actions-annotated-en.png)
 
 ## What Hogwatcher tracks
 
@@ -30,6 +32,8 @@ Open the process monitor with `Cmd+Opt+Shift+P` (`Ctrl+Alt+Shift+P`), the Comman
 ![Hogwatcher sidebar badges and footer](assets/screenshot-sidebar-annotated-en.png)
 
 ![Hogwatcher Process Details view](assets/screenshot-details-annotated-en.png)
+
+![Hogwatcher Allowlisted processes settings editor](assets/screenshot-settings-allowlist-annotated-en.png)
 
 ## Platform support
 
