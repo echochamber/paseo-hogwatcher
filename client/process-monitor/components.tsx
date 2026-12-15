@@ -196,6 +196,7 @@ export function HierarchyBreadcrumb({
           {crumbs.map((crumb, idx) => (
             <View
               key={`stack-${crumb.label}-${idx}`}
+              testID={`hogwatcher-crumb-${idx}`}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -212,6 +213,7 @@ export function HierarchyBreadcrumb({
           {crumbs.map((crumb, idx) => (
             <View
               key={`inline-${crumb.label}-${idx}`}
+              testID={`hogwatcher-crumb-${idx}`}
               style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flexShrink: 1 }}
             >
               {idx > 0 ? <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} /> : null}
@@ -1138,6 +1140,7 @@ export function MetricColumns({
       )}
 
       <View
+        testID={secondaryAction && action ? "hogwatcher-inline-actions" : undefined}
         style={{
           minWidth: 50,
           flexDirection: "row",

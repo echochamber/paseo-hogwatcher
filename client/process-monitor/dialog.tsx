@@ -1229,7 +1229,10 @@ function SessionProcessesBody({
             ) : null}
 
             {sortedLingering.length > 0 ? (
-              <View style={{ gap: 8, ...(stopMenuOpen ? { zIndex: 30 } : {}) }}>
+              <View
+                testID="hogwatcher-residual-section"
+                style={{ gap: 8, ...(stopMenuOpen ? { zIndex: 30 } : {}) }}
+              >
                 <View
                   style={{
                     flexDirection: "row",

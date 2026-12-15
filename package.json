@@ -22,15 +22,20 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test server/platform/parsers.test.ts server/process-monitor/classifier.test.ts"
+    "test": "tsx --test server/platform/parsers.test.ts server/process-monitor/classifier.test.ts",
+    "screenshots": "node scripts/screenshots/capture.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.2",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^26.6.11",
     "@types/react": "~19.2.0",
+    "esbuild": "^0.28.2",
+    "lucide-react": "^1.92.0",
     "react": "19.1.0",
+    "react-dom": "19.1.0",
     "react-native": "0.81.5",
+    "react-native-web": "^0.22.0",
     "tsx": "^4.23.16",
     "typescript": "^5.9.3",
     "zod": "^4.4.3"

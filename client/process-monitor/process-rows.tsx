@@ -214,6 +214,7 @@ export const ProcessRow = memo(function ProcessRow({
 
   return (
     <View
+      testID={proc.stale ? "hogwatcher-idle-row" : `hogwatcher-proc-row-${proc.pid}`}
       style={{
         flexDirection: "row",
         alignItems: showFullPath ? "flex-start" : "center",
@@ -452,6 +453,7 @@ export const ProcessUnitRow = memo(function ProcessUnitRow({
 
   return (
     <View
+      testID="hogwatcher-unit-group"
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -1159,14 +1161,16 @@ const TabSection = memo(function TabSection({
           colors={colors}
           fullAction={
             tab.agentId ? (
-              <QuietIconButton
-                icon="ArrowUpRight"
-                label={`Open ${tab.title} session`}
-                tooltip="Open session"
-                variant="ghost"
-                colors={colors}
-                onPress={() => onOpenAgent(tab.agentId!)}
-              />
+              <View testID="hogwatcher-open-session-btn">
+                <QuietIconButton
+                  icon="ArrowUpRight"
+                  label={`Open ${tab.title} session`}
+                  tooltip="Open session"
+                  variant="ghost"
+                  colors={colors}
+                  onPress={() => onOpenAgent(tab.agentId!)}
+                />
+              </View>
             ) : undefined
           }
         />
@@ -1354,14 +1358,16 @@ const WorkspaceCard = memo(function WorkspaceCard({
           colors={colors}
           fullAction={
             singleTab?.agentId ? (
-              <QuietIconButton
-                icon="ArrowUpRight"
-                label={`Open ${ws.workspaceName} session`}
-                tooltip="Open session"
-                variant="ghost"
-                colors={colors}
-                onPress={() => onOpenAgent(singleTab.agentId!)}
-              />
+              <View testID="hogwatcher-open-session-btn">
+                <QuietIconButton
+                  icon="ArrowUpRight"
+                  label={`Open ${ws.workspaceName} session`}
+                  tooltip="Open session"
+                  variant="ghost"
+                  colors={colors}
+                  onPress={() => onOpenAgent(singleTab.agentId!)}
+                />
+              </View>
             ) : undefined
           }
         />

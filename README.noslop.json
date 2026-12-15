@@ -54,7 +54,7 @@
         },
         {
           "type": "text",
-          "text": "![Hogwatcher Processes modal](assets/screenshot-annotated-en.png)"
+          "text": "![Hogwatcher Processes modal: residual processes, session jump, and idle alerts](assets/screenshot-annotated-en.png)\n\n![Hogwatcher Processes modal: process groups and inline actions](assets/screenshot-actions-annotated-en.png)"
         }
       ]
     },
@@ -90,11 +90,7 @@
         },
         {
           "type": "text",
-          "text": "![Hogwatcher sidebar badges and footer](assets/screenshot-sidebar-annotated-en.png)"
-        },
-        {
-          "type": "text",
-          "text": "![Hogwatcher Process Details view](assets/screenshot-details-annotated-en.png)"
+          "text": "![Hogwatcher sidebar badges and footer](assets/screenshot-sidebar-annotated-en.png)\n\n![Hogwatcher Process Details view](assets/screenshot-details-annotated-en.png)\n\n![Hogwatcher Allowlisted processes settings editor](assets/screenshot-settings-allowlist-annotated-en.png)"
         }
       ]
     },
