@@ -1,6 +1,6 @@
 {
   "name": "paseo-hogwatcher",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Inspect CPU and memory usage by Paseo session and stop residual or idle background processes.",
   "license": "Apache-2.0",
   "repository": {
