@@ -112,7 +112,9 @@ jobs:
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
           ' "$next_version"
 
-          git add package.json
+          node scripts/changelog.mjs --next "$next_version"
+
+          git add package.json CHANGELOG.md
           git commit -m "Bump version to v$next_version"
           remote_url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           remote_branch_sha=$(git ls-remote "$remote_url" "refs/heads/$branch" | awk '{print $1}')

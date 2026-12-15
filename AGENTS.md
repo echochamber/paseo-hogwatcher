@@ -48,6 +48,7 @@ paseo plugin reload hogwatcher                # reload live client and server bu
 | `shared/` | Zod RPC/settings contracts, scope filtering, process-tree unit grouping, formatting |
 | `scripts/screenshots/` | Real-component screenshot harness (`esbuild` + `react-native-web` + headless Chrome) |
 | `scripts/verify-readme.mjs` | Zero-dependency CI check keeping `README.md` in sync with `README.noslop.json` |
+| `scripts/changelog.mjs`, `CHANGELOG.md` | Automated changelog generator (updated in version-bump PRs, extracted for GitHub Release notes, checked in CI) |
 | `README.noslop.json`, `README.md` | Structured README source and generated output (edit the JSON, then rebuild) |
 | `OVERVIEW.md` | Paseo plugin registry description (must not contain install commands; checked in CI) |
 

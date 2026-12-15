@@ -97,11 +97,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          release_url=$(gh release create "${{ steps.meta.outputs.tag }}" "${{ steps.pack.outputs.tarball }}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "${{ steps.meta.outputs.sha }}" \
-            --title "${{ steps.meta.outputs.tag }}" \
-            --generate-notes)
+          notes_file="/tmp/release-notes.md"
+          if node scripts/changelog.mjs --extract "${{ steps.meta.outputs.version }}" > "$notes_file" 2>/dev/null; then
+            release_url=$(gh release create "${{ steps.meta.outputs.tag }}" "${{ steps.pack.outputs.tarball }}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "${{ steps.meta.outputs.sha }}" \
+              --title "${{ steps.meta.outputs.tag }}" \
+              --notes-file "$notes_file")
+          else
+            release_url=$(gh release create "${{ steps.meta.outputs.tag }}" "${{ steps.pack.outputs.tarball }}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "${{ steps.meta.outputs.sha }}" \
+              --title "${{ steps.meta.outputs.tag }}" \
+              --generate-notes)
+          fi
           echo "url=$release_url" >> "$GITHUB_OUTPUT"
 
       - name: Publish to npm (optional, when NPM_TOKEN is configured)
