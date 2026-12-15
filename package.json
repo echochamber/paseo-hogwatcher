@@ -23,7 +23,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "tsx --test server/platform/parsers.test.ts server/process-monitor/classifier.test.ts",
-    "screenshots": "node scripts/screenshots/capture.mjs"
+    "screenshots": "node scripts/screenshots/capture.mjs",
+    "changelog": "node scripts/changelog.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.2",

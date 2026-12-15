@@ -74,6 +74,7 @@ scripts/release.sh --watch        # Open the dev-to-main release PR and watch it
 
 - [Plugin overview](OVERVIEW.md): Paseo plugin registry description.
 - [CI workflow](.github/workflows/ci.yml): Typecheck, unit tests, React Native boundary checks, and tarball validation.
+- [Changelog](CHANGELOG.md): Release history and per-version changes.
 - [Apache-2.0 License](LICENSE): License terms.
 
 <!-- Built by noslop from README.noslop.json. Edit the plan, then run: readme build README.noslop.json -->

@@ -54,6 +54,9 @@ jobs:
       - name: Verify README.noslop.json
         run: node scripts/verify-readme.mjs
 
+      - name: Verify CHANGELOG.md
+        run: node scripts/changelog.mjs --check
+
       - name: Paseo plugin contract checks
         run: |
           set -euo pipefail
