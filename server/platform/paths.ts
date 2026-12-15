@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import path from "node:path";
-import { tokenizeCommandLine } from "../../shared/format";
+import { setBoundedMapEntry, tokenizeCommandLine } from "../../shared/format";
 
 export { tokenizeCommandLine };
 
@@ -63,13 +63,12 @@ export async function safeRealpath(rawPath: string): Promise<string> {
     resolved = rawPath;
   }
 
-  if (realpathCache.has(rawPath)) {
-    realpathCache.delete(rawPath);
-  } else if (realpathCache.size >= REALPATH_CACHE_MAX) {
-    const oldest = realpathCache.keys().next().value;
-    if (oldest !== undefined) realpathCache.delete(oldest);
-  }
-  realpathCache.set(rawPath, { resolved, expiresAtMs: nowMs + REALPATH_CACHE_TTL_MS });
+  setBoundedMapEntry(
+    realpathCache,
+    rawPath,
+    { resolved, expiresAtMs: nowMs + REALPATH_CACHE_TTL_MS },
+    REALPATH_CACHE_MAX,
+  );
   return resolved;
 }
 

@@ -1,36 +1,51 @@
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { useAgent } from "@getpaseo/plugin/client";
+import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { formatCpu, formatMemory } from "../../shared/format";
+import { type SortMode, formatCpu, formatMemory, formatShortUptime } from "../../shared/format";
 import type {
   AgentProcessGroup,
   ProcessItem,
   ProcessRef,
   WorkspaceProcessGroup,
 } from "../../shared/process-monitor";
-import type { ProcessScope, ProjectWorkspaceGroup } from "../../shared/process-monitor/scope";
+import {
+  type ProcessScope,
+  type ProjectWorkspaceGroup,
+  sessionMaxElapsedSeconds,
+  workspaceMaxElapsedSeconds,
+} from "../../shared/process-monitor/scope";
 import {
   type ProcessUnit,
   collectUniquePorts,
+  formatProcessDisplay,
   formatUnitPorts,
   groupProcessUnits,
+  shortenHomePath,
+  summarizeProcessUnit,
 } from "../../shared/process-monitor/units";
 import { MONO_FONT } from "../ui/mono";
 import {
+  ExplainButton,
+  InlineStopButton,
   MetricColumns,
+  NativeTooltip,
   QuietButton,
   QuietIconButton,
+  QuietNavLink,
   type ThemeColors,
   pluralize,
   tabIconName,
 } from "./components";
-import type {
-  InvestigateConfirmTarget,
-  ProcessDetailTarget,
-  ProcessHierarchy,
+import {
+  type InvestigateConfirmTarget,
+  type ProcessDetailTarget,
+  type ProcessHierarchy,
+  buildProcessInvestigateTarget,
+  processInvestigateKey,
 } from "./modals";
 
-export type SortMode = "memory" | "cpu";
+export type { SortMode };
 
 export interface StopRequest {
   scope: "pids" | "residual" | "idle";
@@ -38,10 +53,96 @@ export interface StopRequest {
   label: string;
 }
 
+export interface DrillUnitSelection {
+  unitKey: string;
+  sessionId: string;
+  context: ProcessHierarchy;
+  agentId?: string | null;
+}
+
+function AgentProviderIcon({
+  agentId,
+  fallbackIcon,
+  size = 11,
+  color,
+}: {
+  agentId: string;
+  fallbackIcon?: string;
+  size?: number;
+  color: string;
+}) {
+  const provider = useAgent(agentId, (a) => a.provider);
+  if (provider) return <ProviderIcon provider={provider} size={size} color={color} />;
+  if (fallbackIcon) return <Icon name={fallbackIcon} size={size} color={color} />;
+  return null;
+}
+
+function PortBadge({ label, colors }: { label: string; colors: ThemeColors }) {
+  return (
+    <Text
+      numberOfLines={1}
+      style={{
+        color: colors.accent,
+        fontSize: 11,
+        fontWeight: "500",
+        fontFamily: MONO_FONT,
+        flexShrink: 0,
+      }}
+    >
+      {label}
+    </Text>
+  );
+}
+
+function GroupChip({
+  label,
+  hovered = false,
+  colors,
+}: {
+  label: string;
+  hovered?: boolean;
+  colors: ThemeColors;
+}) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 2,
+        paddingHorizontal: 5,
+        paddingVertical: 1,
+        borderRadius: 4,
+        backgroundColor: hovered ? colors.surface2 : "transparent",
+        flexShrink: 0,
+      }}
+    >
+      <Text
+        numberOfLines={1}
+        style={{
+          color: hovered ? colors.foreground : colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "500",
+        }}
+      >
+        {label}
+      </Text>
+      <Icon
+        name="ChevronRight"
+        size={11}
+        color={hovered ? colors.foreground : colors.foregroundMuted}
+      />
+    </View>
+  );
+}
+
 export const ProcessRow = memo(function ProcessRow({
   proc,
   context,
   unitPorts,
+  sortMode,
+  isRootInDetail = false,
+  showFullPath = false,
+  hasTopDivider = false,
   busy,
   investigatingThis,
   investigateDisabled,
@@ -55,6 +156,10 @@ export const ProcessRow = memo(function ProcessRow({
   proc: ProcessItem;
   context: ProcessHierarchy;
   unitPorts?: readonly string[];
+  sortMode: SortMode;
+  isRootInDetail?: boolean;
+  showFullPath?: boolean;
+  hasTopDivider?: boolean;
   busy: boolean;
   investigatingThis: boolean;
   investigateDisabled: boolean;
@@ -66,6 +171,7 @@ export const ProcessRow = memo(function ProcessRow({
   onStop: (request: StopRequest) => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const [confirmingStop, setConfirmingStop] = useState(false);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -76,10 +182,12 @@ export const ProcessRow = memo(function ProcessRow({
 
   const isZombie = proc.stateFlag === "zombie";
   const fullCommand = proc.fullCommand || proc.command;
-  const hasHoverTooltip = fullCommand !== proc.command || proc.command.length > 26;
+  const display = useMemo(() => formatProcessDisplay(proc), [proc]);
+  const hasHoverTooltip =
+    !showFullPath && (fullCommand !== display.title || display.title.length > 26);
   const isHovered = hasHoverTooltip && hovered;
   const portLabel =
-    context.isLingering && !proc.isDirectAgentRoot && proc.listeningPorts.length > 0
+    !proc.isDirectAgentRoot && proc.listeningPorts.length > 0
       ? formatUnitPorts(proc.listeningPorts)
       : "";
 
@@ -98,21 +206,29 @@ export const ProcessRow = memo(function ProcessRow({
     setHovered(false);
   }
 
+  const secondaryLine = showFullPath
+    ? shortenHomePath(fullCommand)
+    : proc.stale && proc.staleLabel
+      ? proc.staleLabel
+      : null;
+
   return (
     <View
       style={{
         flexDirection: "row",
-        alignItems: "center",
+        alignItems: showFullPath ? "flex-start" : "center",
         justifyContent: "space-between",
         gap: 10,
-        paddingVertical: 5,
+        paddingVertical: showFullPath ? 9 : 7,
+        paddingHorizontal: 10,
+        ...(hasTopDivider ? { borderTopWidth: 1, borderTopColor: colors.border } : {}),
         ...(isHovered ? { zIndex: 60 } : {}),
       }}
     >
       <View style={{ position: "relative", flex: 1, minWidth: 0 }}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`View details for ${proc.command}`}
+          accessibilityLabel={`View details for ${display.title}`}
           onHoverIn={hasHoverTooltip ? scheduleHover : undefined}
           onHoverOut={hasHoverTooltip ? clearHover : undefined}
           onPress={() => {
@@ -127,26 +243,65 @@ export const ProcessRow = memo(function ProcessRow({
         >
           {({ pressed }) => (
             <View style={{ opacity: pressed ? 0.72 : 1, gap: 2 }}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: colors.foreground,
-                  fontSize: 12,
-                  fontFamily: MONO_FONT,
-                }}
-              >
-                {proc.command}
-              </Text>
-              {proc.stale && proc.staleLabel ? (
-                <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11 }}>
-                  {proc.staleLabel}
-                </Text>
-              ) : portLabel ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
                 <Text
                   numberOfLines={1}
-                  style={{ color: colors.foregroundMuted, fontSize: 11, fontFamily: MONO_FONT }}
+                  style={{
+                    color: colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: "500",
+                    fontFamily: MONO_FONT,
+                    flexShrink: 1,
+                  }}
                 >
-                  {portLabel}
+                  {display.title}
+                </Text>
+                {portLabel ? <PortBadge label={portLabel} colors={colors} /> : null}
+                {isRootInDetail ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface2,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "500" }}>
+                      root
+                    </Text>
+                  </View>
+                ) : null}
+                {showFullPath ? (
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: 10.5,
+                      fontFamily: MONO_FONT,
+                      flexShrink: 0,
+                    }}
+                  >
+                    PID {proc.pid}
+                  </Text>
+                ) : null}
+              </View>
+              {secondaryLine ? (
+                <Text
+                  numberOfLines={showFullPath ? 2 : 1}
+                  style={{
+                    color:
+                      !showFullPath && proc.stale && proc.staleLabel
+                        ? colors.statusWarning
+                        : colors.foregroundMuted,
+                    fontSize: 11,
+                    fontFamily:
+                      !showFullPath && proc.stale && proc.staleLabel ? undefined : MONO_FONT,
+                  }}
+                >
+                  {secondaryLine}
                 </Text>
               ) : null}
             </View>
@@ -162,7 +317,7 @@ export const ProcessRow = memo(function ProcessRow({
               left: 0,
               marginBottom: 4,
               minWidth: 220,
-              maxWidth: 440,
+              maxWidth: 420,
               paddingHorizontal: 10,
               paddingVertical: 6,
               borderRadius: 7,
@@ -186,39 +341,37 @@ export const ProcessRow = memo(function ProcessRow({
       </View>
 
       <MetricColumns
+        time={formatShortUptime(proc.elapsedSeconds)}
         memory={formatMemory(proc.rssKb)}
         cpu={formatCpu(proc.cpuPercent)}
+        sortMode={sortMode}
         compact={compact}
+        hideSecondaryAction={confirmingStop}
         colors={colors}
         secondaryAction={
-          <QuietIconButton
-            icon="Search"
-            label={`Investigate ${proc.command} with agent`}
+          <ExplainButton
+            iconOnly
+            targetLabel={display.title}
             disabled={investigateDisabled}
             colors={colors}
-            onPress={() =>
-              onInvestigate({
-                key: `pid:${proc.pid}`,
-                targets: [{ pid: proc.pid, startedAtMs: proc.startedAtMs }],
-                workspaceId: context.workspaceId,
-                sessionTitle: context.sessionTitle,
-                targetLabel: proc.command,
-              })
-            }
+            onPress={() => onInvestigate(buildProcessInvestigateTarget(proc, context))}
           />
         }
         action={
           !isZombie ? (
-            <QuietButton
-              label={busy ? "..." : stopVerb}
+            <InlineStopButton
+              stopVerb={stopVerb}
+              targetLabel={display.title}
               tone={context.isLingering ? "danger" : "default"}
+              variant="ghost"
               disabled={busy || investigatingThis}
               colors={colors}
-              onPress={() =>
+              onArmedChange={setConfirmingStop}
+              onConfirm={() =>
                 onStop({
                   scope: "pids",
                   targets: [{ pid: proc.pid, startedAtMs: proc.startedAtMs }],
-                  label: proc.command,
+                  label: display.title,
                 })
               }
             />
@@ -231,41 +384,52 @@ export const ProcessRow = memo(function ProcessRow({
 
 export const ProcessUnitRow = memo(function ProcessUnitRow({
   unit,
+  sessionId,
+  agentId,
   context,
-  expanded,
+  sortMode,
+  hasTopDivider = false,
   stoppingPids,
   investigatingKey,
   compact,
   stopVerb,
   colors,
-  onToggleExpand,
+  onDrillUnit,
   onSelectDetail,
   onInvestigate,
   onStop,
 }: {
   unit: ProcessUnit;
+  sessionId: string;
+  agentId?: string | null;
   context: ProcessHierarchy;
-  expanded: boolean;
+  sortMode: SortMode;
+  hasTopDivider?: boolean;
   stoppingPids: ReadonlySet<number>;
   investigatingKey: string | null;
   compact: boolean;
   stopVerb: string;
   colors: ThemeColors;
-  onToggleExpand: (unitKey: string) => void;
+  onDrillUnit: (selection: DrillUnitSelection) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
 }) {
+  const [hovered, setHovered] = useState(false);
+  const [confirmingStop, setConfirmingStop] = useState(false);
+  const summary = useMemo(() => summarizeProcessUnit(unit), [unit]);
+
   if (unit.processes.length <= 1) {
     const proc = unit.root;
-    const investigateKey = `pid:${proc.pid}`;
     return (
       <ProcessRow
         proc={proc}
         context={context}
         unitPorts={unit.listeningPorts}
+        sortMode={sortMode}
+        hasTopDivider={hasTopDivider}
         busy={stoppingPids.has(proc.pid)}
-        investigatingThis={investigatingKey === investigateKey}
+        investigatingThis={investigatingKey === processInvestigateKey(proc.pid)}
         investigateDisabled={investigatingKey !== null}
         compact={compact}
         stopVerb={stopVerb}
@@ -281,147 +445,389 @@ export const ProcessUnitRow = memo(function ProcessUnitRow({
   const unitInvestigateKey = `unit:${unit.key}`;
   const investigatingUnit = investigatingKey === unitInvestigateKey;
   const portsText = !unit.root.isDirectAgentRoot ? formatUnitPorts(unit.listeningPorts) : "";
-  const metaParts = [`${unit.processes.length} procs`];
-  if (portsText) metaParts.push(portsText);
-  const metaLine = metaParts.join(" · ");
   const investigateTargets = unit.processes.map((p) => ({
     pid: p.pid,
     startedAtMs: p.startedAtMs,
   }));
 
   return (
-    <View style={{ gap: 2 }}>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 10,
+        paddingVertical: 7,
+        paddingHorizontal: 10,
+        borderRadius: 6,
+        backgroundColor: hovered ? colors.surface2 : "transparent",
+        ...(hasTopDivider ? { borderTopWidth: 1, borderTopColor: colors.border } : {}),
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Inspect ${summary.title} (${unit.processes.length} processes)`}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        onPress={() =>
+          onDrillUnit({
+            unitKey: unit.key,
+            sessionId,
+            context,
+            agentId,
+          })
+        }
+        style={{
+          flex: 1,
+          minWidth: 0,
+        }}
+      >
+        {({ pressed }) => (
+          <View style={{ opacity: pressed ? 0.72 : 1, gap: 2, minWidth: 0 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: colors.foreground,
+                  fontSize: 12.5,
+                  fontWeight: "500",
+                  fontFamily: MONO_FONT,
+                  flexShrink: 1,
+                }}
+              >
+                {summary.title}
+              </Text>
+              {portsText ? <PortBadge label={portsText} colors={colors} /> : null}
+              <GroupChip label={`${unit.processes.length}`} hovered={hovered} colors={colors} />
+            </View>
+            {unit.stale && unit.staleLabel ? (
+              <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11 }}>
+                {unit.staleLabel}
+              </Text>
+            ) : null}
+          </View>
+        )}
+      </Pressable>
+
+      <MetricColumns
+        time={formatShortUptime(unit.elapsedSeconds)}
+        memory={formatMemory(unit.rssKb)}
+        cpu={formatCpu(unit.cpuPercent)}
+        sortMode={sortMode}
+        compact={compact}
+        hideSecondaryAction={confirmingStop}
+        colors={colors}
+        secondaryAction={
+          <ExplainButton
+            iconOnly
+            targetLabel={`${summary.title} (${unit.processes.length} processes)`}
+            plural
+            disabled={investigatingKey !== null}
+            colors={colors}
+            onPress={() =>
+              onInvestigate({
+                key: unitInvestigateKey,
+                targets: investigateTargets,
+                workspaceId: context.workspaceId,
+                sessionTitle: context.sessionTitle,
+                targetLabel: `${summary.title} (${pluralize(unit.processes.length, "process", "processes")})`,
+              })
+            }
+          />
+        }
+        action={
+          !unit.allZombie && unit.stopTargets.length > 0 ? (
+            <InlineStopButton
+              stopVerb={stopVerb}
+              targetLabel={summary.title}
+              count={unit.stopTargets.length}
+              tone={context.isLingering ? "danger" : "default"}
+              variant="ghost"
+              disabled={anyBusy || investigatingUnit}
+              colors={colors}
+              onArmedChange={setConfirmingStop}
+              onConfirm={() =>
+                onStop({
+                  scope: "pids",
+                  targets: unit.stopTargets,
+                  label: summary.title,
+                })
+              }
+            />
+          ) : undefined
+        }
+      />
+    </View>
+  );
+});
+
+export const ProcessUnitDetailView = memo(function ProcessUnitDetailView({
+  unit,
+  context,
+  agentId,
+  sortMode,
+  stoppingPids,
+  investigatingKey,
+  compact,
+  stopVerb,
+  colors,
+  onBack,
+  onOpenAgent,
+  onSelectDetail,
+  onInvestigate,
+  onStop,
+}: {
+  unit: ProcessUnit;
+  context: ProcessHierarchy;
+  agentId?: string | null;
+  sortMode: SortMode;
+  stoppingPids: ReadonlySet<number>;
+  investigatingKey: string | null;
+  compact: boolean;
+  stopVerb: string;
+  colors: ThemeColors;
+  onBack: () => void;
+  onOpenAgent: (agentId: string) => void;
+  onSelectDetail: (target: ProcessDetailTarget) => void;
+  onInvestigate: (target: InvestigateConfirmTarget) => void;
+  onStop: (request: StopRequest) => void;
+}) {
+  const [commandExpanded, setCommandExpanded] = useState(false);
+  const summary = useMemo(() => summarizeProcessUnit(unit), [unit]);
+  const portsText = !unit.root.isDirectAgentRoot ? formatUnitPorts(unit.listeningPorts) : "";
+  const anyBusy = unit.stopTargets.some((t) => stoppingPids.has(t.pid));
+  const unitInvestigateKey = `unit:${unit.key}`;
+  const investigatingUnit = investigatingKey === unitInvestigateKey;
+  const investigateTargets = useMemo(
+    () => unit.processes.map((p) => ({ pid: p.pid, startedAtMs: p.startedAtMs })),
+    [unit.processes],
+  );
+  const fullRootCmd = shortenHomePath(unit.root.fullCommand || unit.root.command);
+  const isLongCommand = fullRootCmd.length > 140;
+
+  const crumbParts: string[] = [];
+  if (context.projectName) crumbParts.push(context.projectName);
+  if (context.workspaceName) {
+    crumbParts.push(context.workspaceName);
+  } else if (context.sessionTitle) {
+    crumbParts.push(context.sessionTitle);
+  }
+
+  return (
+    <View style={{ gap: 12 }}>
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          paddingVertical: 5,
+          gap: 8,
+          paddingBottom: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
         }}
       >
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`${expanded ? "Collapse" : "Expand"} ${unit.root.command} (${unit.processes.length} processes)`}
-          onPress={() => onToggleExpand(unit.key)}
+        <QuietButton
+          icon="ArrowLeft"
+          iconPosition="left"
+          label="Back"
+          colors={colors}
+          onPress={onBack}
+        />
+        <Text
+          numberOfLines={1}
           style={{
             flex: 1,
             minWidth: 0,
-            flexDirection: "row",
-            alignItems: "flex-start",
-            gap: 6,
+            color: colors.foregroundMuted,
+            fontSize: 12,
           }}
         >
-          {({ pressed }) => (
-            <>
-              <View style={{ paddingTop: 2 }}>
-                <Icon
-                  name={expanded ? "ChevronDown" : "ChevronRight"}
-                  size={12}
-                  color={colors.foregroundMuted}
-                />
-              </View>
-              <View style={{ flex: 1, minWidth: 0, opacity: pressed ? 0.72 : 1, gap: 2 }}>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: colors.foreground,
-                    fontSize: 12,
-                    fontFamily: MONO_FONT,
-                  }}
-                >
-                  {unit.root.command}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: unit.stale ? colors.statusWarning : colors.foregroundMuted,
-                    fontSize: 11,
-                    fontFamily: unit.stale ? undefined : MONO_FONT,
-                  }}
-                >
-                  {unit.stale && unit.staleLabel
-                    ? `${unit.processes.length} procs · ${unit.staleLabel}`
-                    : metaLine}
-                </Text>
-              </View>
-            </>
-          )}
-        </Pressable>
+          {crumbParts.join(" / ")}
+        </Text>
+      </View>
 
-        <MetricColumns
-          memory={formatMemory(unit.rssKb)}
-          cpu={formatCpu(unit.cpuPercent)}
-          compact={compact}
-          colors={colors}
-          secondaryAction={
-            <QuietIconButton
-              icon="Search"
-              label={`Investigate ${unit.root.command} (${unit.processes.length} processes) with agent`}
-              disabled={investigatingKey !== null}
+      <View
+        style={{
+          borderRadius: 9,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+          padding: 12,
+          gap: 10,
+        }}
+      >
+        <View style={{ gap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Text
+              numberOfLines={2}
+              style={{
+                color: colors.foreground,
+                fontSize: 13.5,
+                fontWeight: "600",
+                fontFamily: MONO_FONT,
+                flexShrink: 1,
+              }}
+            >
+              {summary.title}
+            </Text>
+            {portsText ? <PortBadge label={portsText} colors={colors} /> : null}
+          </View>
+          <Text
+            selectable
+            numberOfLines={commandExpanded ? undefined : 3}
+            style={{
+              color: colors.foregroundMuted,
+              fontSize: 11,
+              fontFamily: MONO_FONT,
+            }}
+          >
+            {fullRootCmd}
+          </Text>
+          {isLongCommand ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setCommandExpanded((prev) => !prev)}
+              style={{ alignSelf: "flex-start" }}
+            >
+              {({ pressed }) => (
+                <Text
+                  style={{
+                    color: colors.accent,
+                    fontSize: 11,
+                    fontWeight: "500",
+                    opacity: pressed ? 0.7 : 1,
+                  }}
+                >
+                  {commandExpanded ? "Show less" : "Show full command"}
+                </Text>
+              )}
+            </Pressable>
+          ) : null}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
+            <Text style={{ color: colors.foreground, fontWeight: "600" }}>
+              {formatMemory(unit.rssKb)}
+            </Text>{" "}
+            RAM
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
+            <Text style={{ color: colors.foreground, fontWeight: "600" }}>
+              {formatCpu(unit.cpuPercent)}
+            </Text>{" "}
+            CPU
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontVariant: ["tabular-nums"] }}>
+            <Text style={{ color: colors.foreground, fontWeight: "600" }}>
+              {unit.processes.length}
+            </Text>{" "}
+            {unit.processes.length === 1 ? "process" : "processes"}
+          </Text>
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <ExplainButton
+            label="Explain group"
+            targetLabel={`${summary.title} (${unit.processes.length} processes)`}
+            plural
+            disabled={investigatingKey !== null}
+            colors={colors}
+            onPress={() =>
+              onInvestigate({
+                key: unitInvestigateKey,
+                targets: investigateTargets,
+                workspaceId: context.workspaceId,
+                sessionTitle: context.sessionTitle,
+                targetLabel: `${summary.title} (${pluralize(unit.processes.length, "process", "processes")})`,
+              })
+            }
+          />
+          {!unit.allZombie && unit.stopTargets.length > 0 ? (
+            <InlineStopButton
+              stopVerb={stopVerb}
+              targetLabel={summary.title}
+              count={unit.stopTargets.length}
+              iconOnly={false}
+              idleLabel={`${stopVerb} group (${unit.stopTargets.length})`}
+              tone="danger"
+              disabled={anyBusy || investigatingUnit}
               colors={colors}
-              onPress={() =>
-                onInvestigate({
-                  key: unitInvestigateKey,
-                  targets: investigateTargets,
-                  workspaceId: context.workspaceId,
-                  sessionTitle: context.sessionTitle,
-                  targetLabel: `${unit.root.command} (${pluralize(unit.processes.length, "process", "processes")})`,
+              onConfirm={() =>
+                onStop({
+                  scope: "pids",
+                  targets: unit.stopTargets,
+                  label: summary.title,
                 })
               }
             />
-          }
-          action={
-            !unit.allZombie && unit.stopTargets.length > 0 ? (
-              <QuietButton
-                label={anyBusy ? "..." : stopVerb}
-                tone={context.isLingering ? "danger" : "default"}
-                disabled={anyBusy || investigatingUnit}
+          ) : null}
+          {agentId ? (
+            <View style={{ marginLeft: "auto" }}>
+              <QuietNavLink
+                label="Session"
                 colors={colors}
-                onPress={() =>
-                  onStop({
-                    scope: "pids",
-                    targets: unit.stopTargets,
-                    label: unit.root.command,
-                  })
-                }
+                onPress={() => onOpenAgent(agentId)}
               />
-            ) : undefined
-          }
-        />
+            </View>
+          ) : null}
+        </View>
       </View>
 
-      {expanded ? (
+      <View style={{ gap: 6 }}>
         <View
           style={{
-            marginLeft: 12,
-            paddingLeft: 10,
-            borderLeftWidth: 1,
-            borderLeftColor: colors.border,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 4,
           }}
         >
-          {unit.processes.map((proc) => {
-            const procInvestigateKey = `pid:${proc.pid}`;
-            return (
-              <ProcessRow
-                key={`${proc.pid}:${proc.startedAtMs}`}
-                proc={proc}
-                context={context}
-                unitPorts={unit.listeningPorts}
-                busy={stoppingPids.has(proc.pid)}
-                investigatingThis={investigatingKey === procInvestigateKey}
-                investigateDisabled={investigatingKey !== null}
-                compact={compact}
-                stopVerb={stopVerb}
-                colors={colors}
-                onSelectDetail={onSelectDetail}
-                onInvestigate={onInvestigate}
-                onStop={onStop}
-              />
-            );
-          })}
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, fontWeight: "500" }}>
+            Processes in group (sorted by {sortMode === "memory" ? "RAM" : sortMode === "cpu" ? "CPU" : "Time"})
+          </Text>
+          <MetricColumns
+            time="Time"
+            memory="RAM"
+            cpu="CPU"
+            sortMode={sortMode}
+            header
+            compact={compact}
+            colors={colors}
+          />
         </View>
-      ) : null}
+
+        <View
+          style={{
+            borderRadius: 9,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            overflow: "hidden",
+          }}
+        >
+          {unit.processes.map((proc, idx) => (
+            <ProcessRow
+              key={`${proc.pid}:${proc.startedAtMs}`}
+              proc={proc}
+              context={context}
+              unitPorts={unit.listeningPorts}
+              sortMode={sortMode}
+              isRootInDetail={proc.pid === unit.root.pid}
+              showFullPath
+              hasTopDivider={idx > 0}
+              busy={stoppingPids.has(proc.pid)}
+              investigatingThis={investigatingKey === processInvestigateKey(proc.pid)}
+              investigateDisabled={investigatingKey !== null}
+              compact={compact}
+              stopVerb={stopVerb}
+              colors={colors}
+              onSelectDetail={onSelectDetail}
+              onInvestigate={onInvestigate}
+              onStop={onStop}
+            />
+          ))}
+        </View>
+      </View>
     </View>
   );
 });
@@ -431,14 +837,13 @@ export const SessionCard = memo(function SessionCard({
   isUnknown,
   sortMode,
   isExpanded,
-  expandedUnits,
   stoppingPids,
   investigatingKey,
   compact,
   stopVerb,
   colors,
   onToggleExpand,
-  onToggleUnit,
+  onDrillUnit,
   onSelectDetail,
   onInvestigate,
   onStop,
@@ -447,14 +852,13 @@ export const SessionCard = memo(function SessionCard({
   isUnknown: boolean;
   sortMode: SortMode;
   isExpanded: boolean;
-  expandedUnits: Readonly<Record<string, boolean>>;
   stoppingPids: ReadonlySet<number>;
   investigatingKey: string | null;
   compact: boolean;
   stopVerb: string;
   colors: ThemeColors;
   onToggleExpand: (sessionId: string) => void;
-  onToggleUnit: (unitKey: string) => void;
+  onDrillUnit: (selection: DrillUnitSelection) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
@@ -500,15 +904,13 @@ export const SessionCard = memo(function SessionCard({
   return (
     <View
       style={{
-        borderRadius: 8,
+        borderRadius: 9,
         borderWidth: 1,
         borderColor: colors.border,
         borderLeftWidth: isUnknown ? 1 : 3,
         borderLeftColor: isUnknown ? colors.border : colors.statusWarning,
         backgroundColor: colors.surface1,
-        paddingVertical: 10,
-        paddingHorizontal: 12,
-        gap: 8,
+        overflow: "hidden",
       }}
     >
       <View
@@ -517,6 +919,8 @@ export const SessionCard = memo(function SessionCard({
           alignItems: "center",
           justifyContent: "space-between",
           gap: 10,
+          paddingVertical: 9,
+          paddingHorizontal: 12,
         }}
       >
         <Pressable
@@ -529,7 +933,16 @@ export const SessionCard = memo(function SessionCard({
             size={14}
             color={colors.foregroundMuted}
           />
-          <Icon name={tabIconName(session.kind)} size={14} color={colors.foregroundMuted} />
+          {session.agentId ? (
+            <AgentProviderIcon
+              agentId={session.agentId}
+              fallbackIcon={tabIconName(session.kind)}
+              size={14}
+              color={colors.foregroundMuted}
+            />
+          ) : (
+            <Icon name={tabIconName(session.kind)} size={14} color={colors.foregroundMuted} />
+          )}
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text
               numberOfLines={1}
@@ -551,14 +964,17 @@ export const SessionCard = memo(function SessionCard({
         </Pressable>
 
         <MetricColumns
+          time={formatShortUptime(sessionMaxElapsedSeconds(session))}
           memory={formatMemory(session.rssKb)}
           cpu={formatCpu(session.cpuPercent)}
+          sortMode={sortMode}
           compact={compact}
           colors={colors}
           secondaryAction={
-            <QuietIconButton
-              icon="Search"
-              label={`Investigate ${session.title} with agent`}
+            <ExplainButton
+              iconOnly
+              targetLabel={session.title}
+              plural={session.processes.length !== 1}
               disabled={investigatingKey !== null}
               colors={colors}
               onPress={() =>
@@ -574,12 +990,15 @@ export const SessionCard = memo(function SessionCard({
           }
           action={
             !isUnknown && stopRefs.length > 0 ? (
-              <QuietButton
-                label={anyBusy ? "..." : stopVerb}
+              <InlineStopButton
+                stopVerb={stopVerb}
+                targetLabel={session.title}
+                count={stopRefs.length}
                 tone="danger"
+                variant="ghost"
                 disabled={anyBusy}
                 colors={colors}
-                onPress={() =>
+                onConfirm={() =>
                   onStop({ scope: "pids", targets: stopRefs, label: session.title })
                 }
               />
@@ -593,22 +1012,23 @@ export const SessionCard = memo(function SessionCard({
           style={{
             borderTopWidth: 1,
             borderTopColor: colors.border,
-            paddingTop: 6,
-            paddingLeft: 22,
           }}
         >
-          {sessionUnits.map((unit) => (
+          {sessionUnits.map((unit, idx) => (
             <ProcessUnitRow
               key={`unit-${unit.key}`}
               unit={unit}
+              sessionId={session.id}
+              agentId={session.agentId}
               context={context}
-              expanded={expandedUnits[unit.key] ?? false}
+              sortMode={sortMode}
+              hasTopDivider={idx > 0}
               stoppingPids={stoppingPids}
               investigatingKey={investigatingKey}
               compact={compact}
               stopVerb={stopVerb}
               colors={colors}
-              onToggleExpand={onToggleUnit}
+              onDrillUnit={onDrillUnit}
               onSelectDetail={onSelectDetail}
               onInvestigate={onInvestigate}
               onStop={onStop}
@@ -620,14 +1040,12 @@ export const SessionCard = memo(function SessionCard({
   );
 });
 
-const ExpandableTabRow = memo(function ExpandableTabRow({
+const TabSection = memo(function TabSection({
   tab,
   ws,
-  asWorkspaceRow = false,
-  hasTopDivider = false,
+  isFirstTab,
   scopeKind,
   expandedTabs,
-  expandedUnits,
   sortMode,
   stoppingPids,
   investigatingKey,
@@ -635,7 +1053,7 @@ const ExpandableTabRow = memo(function ExpandableTabRow({
   stopVerb,
   colors,
   onToggleTab,
-  onToggleUnit,
+  onDrillUnit,
   onOpenAgent,
   onSelectDetail,
   onInvestigate,
@@ -643,11 +1061,9 @@ const ExpandableTabRow = memo(function ExpandableTabRow({
 }: {
   tab: AgentProcessGroup;
   ws: WorkspaceProcessGroup;
-  asWorkspaceRow?: boolean;
-  hasTopDivider?: boolean;
+  isFirstTab: boolean;
   scopeKind: ProcessScope["kind"];
   expandedTabs: Readonly<Record<string, boolean>>;
-  expandedUnits: Readonly<Record<string, boolean>>;
   sortMode: SortMode;
   stoppingPids: ReadonlySet<number>;
   investigatingKey: string | null;
@@ -655,16 +1071,14 @@ const ExpandableTabRow = memo(function ExpandableTabRow({
   stopVerb: string;
   colors: ThemeColors;
   onToggleTab: (tabId: string, currentExpanded: boolean) => void;
-  onToggleUnit: (unitKey: string) => void;
+  onDrillUnit: (selection: DrillUnitSelection) => void;
   onOpenAgent: (agentId: string) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
 }) {
-  const defaultExpanded =
-    scopeKind === "session" || (scopeKind === "workspace" && asWorkspaceRow);
+  const defaultExpanded = scopeKind === "session" || isFirstTab;
   const isExpanded = expandedTabs[tab.id] ?? defaultExpanded;
-  const title = asWorkspaceRow ? ws.workspaceName : tab.title;
 
   const units = useMemo(
     () => (isExpanded ? groupProcessUnits(tab.processes, sortMode) : []),
@@ -681,72 +1095,75 @@ const ExpandableTabRow = memo(function ExpandableTabRow({
   };
 
   return (
-    <View
-      style={{
-        ...(hasTopDivider
-          ? { borderTopWidth: 1, borderTopColor: colors.border, marginTop: 6, paddingTop: 10 }
-          : asWorkspaceRow
-            ? {}
-            : { paddingVertical: 6 }),
-        gap: 6,
-      }}
-    >
+    <View style={{ borderTopWidth: 1, borderTopColor: colors.border }}>
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 10,
+          paddingVertical: 7,
+          paddingHorizontal: 12,
+          backgroundColor: colors.surface2,
         }}
       >
         <Pressable
           accessibilityRole="button"
           onPress={() => onToggleTab(tab.id, isExpanded)}
-          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}
+          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}
         >
           <Icon
             name={isExpanded ? "ChevronDown" : "ChevronRight"}
-            size={asWorkspaceRow ? 14 : 13}
+            size={12}
             color={colors.foregroundMuted}
           />
-          <Icon
-            name={tabIconName(tab.kind)}
-            size={asWorkspaceRow ? 14 : 13}
-            color={colors.foregroundMuted}
-          />
-          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                color: colors.foreground,
-                fontSize: 13,
-                fontWeight: asWorkspaceRow ? "600" : "500",
-              }}
-            >
-              {title}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={{
-                color: tab.staleCount > 0 ? colors.statusWarning : colors.foregroundMuted,
-                fontSize: 11,
-              }}
-            >
-              {pluralize(tab.processes.length, "process", "processes")}
-              {tab.staleCount > 0 ? `, ${tab.staleCount} idle` : ""}
-            </Text>
-          </View>
+          {tab.agentId ? (
+            <AgentProviderIcon
+              agentId={tab.agentId}
+              fallbackIcon={tabIconName(tab.kind)}
+              size={12}
+              color={colors.foregroundMuted}
+            />
+          ) : (
+            <Icon name={tabIconName(tab.kind)} size={12} color={colors.foregroundMuted} />
+          )}
+          <Text
+            numberOfLines={1}
+            style={{
+              color: colors.foreground,
+              fontSize: 12,
+              fontWeight: "500",
+              flexShrink: 1,
+            }}
+          >
+            {tab.title}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: tab.staleCount > 0 ? colors.statusWarning : colors.foregroundMuted,
+              fontSize: 11,
+              flexShrink: 0,
+            }}
+          >
+            · {pluralize(tab.processes.length, "proc", "procs")}
+          </Text>
         </Pressable>
 
         <MetricColumns
+          time={formatShortUptime(sessionMaxElapsedSeconds(tab))}
           memory={formatMemory(tab.rssKb)}
           cpu={formatCpu(tab.cpuPercent)}
+          sortMode={sortMode}
           compact={compact}
           colors={colors}
-          action={
+          fullAction={
             tab.agentId ? (
-              <QuietButton
-                label="Open"
+              <QuietIconButton
+                icon="ArrowUpRight"
+                label={`Open ${tab.title} session`}
+                tooltip="Open session"
+                variant="ghost"
                 colors={colors}
                 onPress={() => onOpenAgent(tab.agentId!)}
               />
@@ -756,26 +1173,22 @@ const ExpandableTabRow = memo(function ExpandableTabRow({
       </View>
 
       {isExpanded ? (
-        <View
-          style={{
-            marginLeft: 20,
-            paddingLeft: 10,
-            borderLeftWidth: 1.5,
-            borderLeftColor: colors.border,
-          }}
-        >
-          {units.map((unit) => (
+        <View style={{ borderTopWidth: 1, borderTopColor: colors.border }}>
+          {units.map((unit, idx) => (
             <ProcessUnitRow
               key={`unit-${unit.key}`}
               unit={unit}
+              sessionId={tab.id}
+              agentId={tab.agentId}
               context={context}
-              expanded={expandedUnits[unit.key] ?? false}
+              sortMode={sortMode}
+              hasTopDivider={idx > 0}
               stoppingPids={stoppingPids}
               investigatingKey={investigatingKey}
               compact={compact}
               stopVerb={stopVerb}
               colors={colors}
-              onToggleExpand={onToggleUnit}
+              onDrillUnit={onDrillUnit}
               onSelectDetail={onSelectDetail}
               onInvestigate={onInvestigate}
               onStop={onStop}
@@ -787,14 +1200,13 @@ const ExpandableTabRow = memo(function ExpandableTabRow({
   );
 });
 
-const WorkspaceRow = memo(function WorkspaceRow({
+const WorkspaceCard = memo(function WorkspaceCard({
   ws,
   isFirstWorkspace,
-  hasTopDivider,
+  showProjectInline,
   scopeKind,
   expandedWorkspaces,
   expandedTabs,
-  expandedUnits,
   sortMode,
   stoppingPids,
   investigatingKey,
@@ -803,7 +1215,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
   colors,
   onToggleWorkspace,
   onToggleTab,
-  onToggleUnit,
+  onDrillUnit,
   onOpenAgent,
   onSelectDetail,
   onInvestigate,
@@ -811,11 +1223,10 @@ const WorkspaceRow = memo(function WorkspaceRow({
 }: {
   ws: WorkspaceProcessGroup;
   isFirstWorkspace: boolean;
-  hasTopDivider: boolean;
+  showProjectInline: boolean;
   scopeKind: ProcessScope["kind"];
   expandedWorkspaces: Readonly<Record<string, boolean>>;
   expandedTabs: Readonly<Record<string, boolean>>;
-  expandedUnits: Readonly<Record<string, boolean>>;
   sortMode: SortMode;
   stoppingPids: ReadonlySet<number>;
   investigatingKey: string | null;
@@ -824,75 +1235,104 @@ const WorkspaceRow = memo(function WorkspaceRow({
   colors: ThemeColors;
   onToggleWorkspace: (workspaceId: string, currentExpanded: boolean) => void;
   onToggleTab: (tabId: string, currentExpanded: boolean) => void;
-  onToggleUnit: (unitKey: string) => void;
+  onDrillUnit: (selection: DrillUnitSelection) => void;
   onOpenAgent: (agentId: string) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
 }) {
-  if (ws.tabs.length === 1) {
-    return (
-      <ExpandableTabRow
-        tab={ws.tabs[0]!}
-        ws={ws}
-        asWorkspaceRow
-        hasTopDivider={hasTopDivider}
-        scopeKind={scopeKind}
-        expandedTabs={expandedTabs}
-        expandedUnits={expandedUnits}
-        sortMode={sortMode}
-        stoppingPids={stoppingPids}
-        investigatingKey={investigatingKey}
-        compact={compact}
-        stopVerb={stopVerb}
-        colors={colors}
-        onToggleTab={onToggleTab}
-        onToggleUnit={onToggleUnit}
-        onOpenAgent={onOpenAgent}
-        onSelectDetail={onSelectDetail}
-        onInvestigate={onInvestigate}
-        onStop={onStop}
-      />
-    );
-  }
+  const [headerHovered, setHeaderHovered] = useState(false);
+  const singleTab = ws.tabs.length === 1 ? ws.tabs[0]! : null;
+  const isExpanded = singleTab
+    ? (expandedTabs[singleTab.id] ??
+      (isFirstWorkspace || scopeKind === "workspace" || scopeKind === "session"))
+    : (expandedWorkspaces[ws.workspaceId] ??
+      (isFirstWorkspace || scopeKind === "workspace" || scopeKind === "session"));
 
-  const isExpanded =
-    expandedWorkspaces[ws.workspaceId] ??
-    (isFirstWorkspace || scopeKind === "workspace" || scopeKind === "session");
+  const singleTabUnits = useMemo(
+    () => (singleTab && isExpanded ? groupProcessUnits(singleTab.processes, sortMode) : []),
+    [singleTab, isExpanded, sortMode],
+  );
+
+  const singleTabContext = useMemo<ProcessHierarchy | null>(
+    () =>
+      singleTab
+        ? {
+            projectName: ws.projectName,
+            workspaceName: ws.workspaceName,
+            workspaceId: singleTab.workspaceId,
+            sessionTitle: singleTab.title,
+            sessionKind: singleTab.kind,
+            isLingering: false,
+          }
+        : null,
+    [singleTab, ws.projectName, ws.workspaceName],
+  );
+
+  const metaParts: string[] = [];
+  if (showProjectInline && ws.projectName) metaParts.push(ws.projectName);
+  if (singleTab) {
+    metaParts.push(pluralize(singleTab.processes.length, "process", "processes"));
+    if (singleTab.staleCount > 0) metaParts.push(`${singleTab.staleCount} idle`);
+  } else {
+    metaParts.push(pluralize(ws.tabs.length, "tab", "tabs"));
+    if (ws.staleCount > 0) metaParts.push(`${ws.staleCount} idle`);
+  }
 
   return (
     <View
       style={{
-        ...(hasTopDivider
-          ? { borderTopWidth: 1, borderTopColor: colors.border, marginTop: 6, paddingTop: 10 }
-          : {}),
-        gap: 4,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        overflow: "hidden",
       }}
     >
-      <Pressable
-        accessibilityRole="button"
-        onPress={() => onToggleWorkspace(ws.workspaceId, isExpanded)}
+      <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 10,
+          paddingVertical: 8,
+          paddingHorizontal: 10,
+          backgroundColor: isExpanded || headerHovered ? colors.surface2 : colors.surface1,
         }}
       >
-        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
-          <Icon
-            name={isExpanded ? "ChevronDown" : "ChevronRight"}
-            size={14}
-            color={colors.foregroundMuted}
-          />
-          <Icon name="Layers" size={14} color={colors.foregroundMuted} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: isExpanded }}
+          onHoverIn={() => setHeaderHovered(true)}
+          onHoverOut={() => setHeaderHovered(false)}
+          onPress={() =>
+            singleTab
+              ? onToggleTab(singleTab.id, isExpanded)
+              : onToggleWorkspace(ws.workspaceId, isExpanded)
+          }
+          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}
+        >
           <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-            <Text
-              numberOfLines={1}
-              style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}
-            >
-              {ws.workspaceName}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+              {singleTab?.agentId ? (
+                <AgentProviderIcon
+                  agentId={singleTab.agentId}
+                  size={13}
+                  color={colors.foregroundMuted}
+                />
+              ) : null}
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: colors.foreground,
+                  fontSize: 13,
+                  fontWeight: "600",
+                  flexShrink: 1,
+                }}
+              >
+                {ws.workspaceName}
+              </Text>
+            </View>
             <Text
               numberOfLines={1}
               style={{
@@ -900,37 +1340,67 @@ const WorkspaceRow = memo(function WorkspaceRow({
                 fontSize: 11,
               }}
             >
-              {pluralize(ws.tabs.length, "tab", "tabs")}
-              {ws.staleCount > 0 ? `, ${ws.staleCount} idle` : ""}
+              {metaParts.join(" · ")}
             </Text>
           </View>
-        </View>
+        </Pressable>
 
         <MetricColumns
+          time={formatShortUptime(workspaceMaxElapsedSeconds(ws))}
           memory={formatMemory(ws.rssKb)}
           cpu={formatCpu(ws.cpuPercent)}
+          sortMode={sortMode}
           compact={compact}
           colors={colors}
+          fullAction={
+            singleTab?.agentId ? (
+              <QuietIconButton
+                icon="ArrowUpRight"
+                label={`Open ${ws.workspaceName} session`}
+                tooltip="Open session"
+                variant="ghost"
+                colors={colors}
+                onPress={() => onOpenAgent(singleTab.agentId!)}
+              />
+            ) : undefined
+          }
         />
-      </Pressable>
+      </View>
 
-      {isExpanded && ws.tabs.length > 0 ? (
-        <View
-          style={{
-            marginLeft: 20,
-            paddingLeft: 10,
-            borderLeftWidth: 1.5,
-            borderLeftColor: colors.border,
-          }}
-        >
-          {ws.tabs.map((tab) => (
-            <ExpandableTabRow
+      {isExpanded && singleTab && singleTabContext ? (
+        <View style={{ borderTopWidth: 1, borderTopColor: colors.border, paddingVertical: 4 }}>
+          {singleTabUnits.map((unit) => (
+            <ProcessUnitRow
+              key={`unit-${unit.key}`}
+              unit={unit}
+              sessionId={singleTab.id}
+              agentId={singleTab.agentId}
+              context={singleTabContext}
+              sortMode={sortMode}
+              stoppingPids={stoppingPids}
+              investigatingKey={investigatingKey}
+              compact={compact}
+              stopVerb={stopVerb}
+              colors={colors}
+              onDrillUnit={onDrillUnit}
+              onSelectDetail={onSelectDetail}
+              onInvestigate={onInvestigate}
+              onStop={onStop}
+            />
+          ))}
+        </View>
+      ) : null}
+
+      {isExpanded && !singleTab && ws.tabs.length > 0 ? (
+        <View>
+          {ws.tabs.map((tab, tabIdx) => (
+            <TabSection
               key={`tab-${tab.id}`}
               tab={tab}
               ws={ws}
+              isFirstTab={tabIdx === 0}
               scopeKind={scopeKind}
               expandedTabs={expandedTabs}
-              expandedUnits={expandedUnits}
               sortMode={sortMode}
               stoppingPids={stoppingPids}
               investigatingKey={investigatingKey}
@@ -938,7 +1408,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
               stopVerb={stopVerb}
               colors={colors}
               onToggleTab={onToggleTab}
-              onToggleUnit={onToggleUnit}
+              onDrillUnit={onDrillUnit}
               onOpenAgent={onOpenAgent}
               onSelectDetail={onSelectDetail}
               onInvestigate={onInvestigate}
@@ -954,10 +1424,10 @@ const WorkspaceRow = memo(function WorkspaceRow({
 export const ProjectGroupCard = memo(function ProjectGroupCard({
   group,
   groupIndex,
+  showProjectHeader,
   scope,
   expandedWorkspaces,
   expandedTabs,
-  expandedUnits,
   sortMode,
   stoppingPids,
   investigatingKey,
@@ -967,7 +1437,7 @@ export const ProjectGroupCard = memo(function ProjectGroupCard({
   onSelectProjectScope,
   onToggleWorkspace,
   onToggleTab,
-  onToggleUnit,
+  onDrillUnit,
   onOpenAgent,
   onSelectDetail,
   onInvestigate,
@@ -975,10 +1445,10 @@ export const ProjectGroupCard = memo(function ProjectGroupCard({
 }: {
   group: ProjectWorkspaceGroup;
   groupIndex: number;
+  showProjectHeader: boolean;
   scope: ProcessScope;
   expandedWorkspaces: Readonly<Record<string, boolean>>;
   expandedTabs: Readonly<Record<string, boolean>>;
-  expandedUnits: Readonly<Record<string, boolean>>;
   sortMode: SortMode;
   stoppingPids: ReadonlySet<number>;
   investigatingKey: string | null;
@@ -988,88 +1458,74 @@ export const ProjectGroupCard = memo(function ProjectGroupCard({
   onSelectProjectScope: (projectName: string) => void;
   onToggleWorkspace: (workspaceId: string, currentExpanded: boolean) => void;
   onToggleTab: (tabId: string, currentExpanded: boolean) => void;
-  onToggleUnit: (unitKey: string) => void;
+  onDrillUnit: (selection: DrillUnitSelection) => void;
   onOpenAgent: (agentId: string) => void;
   onSelectDetail: (target: ProcessDetailTarget) => void;
   onInvestigate: (target: InvestigateConfirmTarget) => void;
   onStop: (request: StopRequest) => void;
 }) {
-  const hasProjectTab = Boolean(group.projectName);
+  const hasProjectBanner = showProjectHeader && Boolean(group.projectName);
   const canFilterProject =
     Boolean(group.projectName) &&
     !(scope.kind === "project" && scope.projectName === group.projectName);
 
   return (
-    <View>
-      {hasProjectTab ? (
-        <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Filter to project ${group.projectName}`}
-            disabled={!canFilterProject}
-            onPress={() => {
-              if (group.projectName) {
-                onSelectProjectScope(group.projectName);
-              }
-            }}
+    <View style={{ gap: 6, paddingTop: groupIndex > 0 ? 14 : 0 }}>
+      {hasProjectBanner ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: 11,
+            paddingBottom: 2,
+          }}
+        >
+          <NativeTooltip
+            title={canFilterProject ? `Filter to project ${group.projectName}` : undefined}
           >
-            {({ pressed }) => (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  backgroundColor: colors.surface1,
-                  borderTopWidth: 1,
-                  borderLeftWidth: 1,
-                  borderRightWidth: 1,
-                  borderColor: colors.border,
-                  borderTopLeftRadius: 7,
-                  borderTopRightRadius: 7,
-                  paddingHorizontal: 10,
-                  paddingTop: 4,
-                  paddingBottom: 4,
-                  marginBottom: -1,
-                  zIndex: 1,
-                  opacity: pressed && canFilterProject ? 0.72 : 1,
-                }}
-              >
-                <Icon name="FolderGit2" size={12} color={colors.foregroundMuted} />
-                <Text
-                  numberOfLines={1}
-                  style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Filter to project ${group.projectName}`}
+              disabled={!canFilterProject}
+              onPress={() => {
+                if (group.projectName) {
+                  onSelectProjectScope(group.projectName);
+                }
+              }}
+            >
+              {({ pressed }) => (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    opacity: pressed && canFilterProject ? 0.72 : 1,
+                  }}
                 >
-                  {group.projectName}
-                </Text>
-              </View>
-            )}
-          </Pressable>
+                  <Icon name="FolderGit2" size={12} color={colors.foregroundMuted} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}
+                  >
+                    {group.projectName}
+                  </Text>
+                </View>
+              )}
+            </Pressable>
+          </NativeTooltip>
         </View>
       ) : null}
 
-      <View
-        style={{
-          borderWidth: 1,
-          borderColor: colors.border,
-          borderTopLeftRadius: hasProjectTab ? 0 : 8,
-          borderTopRightRadius: 8,
-          borderBottomLeftRadius: 8,
-          borderBottomRightRadius: 8,
-          backgroundColor: colors.surface1,
-          paddingHorizontal: 12,
-          paddingVertical: 10,
-        }}
-      >
+      <View style={{ gap: 10 }}>
         {group.workspaces.map((ws, wsIndex) => (
-          <WorkspaceRow
+          <WorkspaceCard
             key={`ws-${ws.workspaceId}`}
             ws={ws}
             isFirstWorkspace={groupIndex === 0 && wsIndex === 0}
-            hasTopDivider={wsIndex > 0}
+            showProjectInline={!hasProjectBanner}
             scopeKind={scope.kind}
             expandedWorkspaces={expandedWorkspaces}
             expandedTabs={expandedTabs}
-            expandedUnits={expandedUnits}
             sortMode={sortMode}
             stoppingPids={stoppingPids}
             investigatingKey={investigatingKey}
@@ -1078,7 +1534,7 @@ export const ProjectGroupCard = memo(function ProjectGroupCard({
             colors={colors}
             onToggleWorkspace={onToggleWorkspace}
             onToggleTab={onToggleTab}
-            onToggleUnit={onToggleUnit}
+            onDrillUnit={onDrillUnit}
             onOpenAgent={onOpenAgent}
             onSelectDetail={onSelectDetail}
             onInvestigate={onInvestigate}

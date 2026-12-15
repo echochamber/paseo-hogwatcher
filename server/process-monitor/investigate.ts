@@ -1,12 +1,13 @@
 import { homedir } from "node:os";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { formatMemory } from "../../shared/format";
-import type {
-  InvestigatorOption,
-  ProcessRef,
-  SelectOption,
+import { formatMemory, providerPrefix } from "../../shared/format";
+import {
+  DEFAULT_INVESTIGATOR_PROVIDER,
+  type InvestigatorOption,
+  type ProcessRef,
+  type SelectOption,
 } from "../../shared/process-monitor";
-import { sameProcessIdentity } from "./attribution";
+import { isInsideWorkspaceDir, matchWorkspaceByCwd, sameProcessIdentity } from "./attribution";
 import { listAllWorkspaces, type SnapshotBundle } from "./snapshot";
 
 export interface InvestigatorConfig {
@@ -16,10 +17,52 @@ export interface InvestigatorConfig {
   extraInstructions: string;
 }
 
-function providerPrefix(spec: string): string {
-  const trimmed = spec.trim();
-  const idx = trimmed.indexOf("/");
-  return idx === -1 ? trimmed : trimmed.slice(0, idx);
+type ProviderSnapshotEntry = NonNullable<
+  Awaited<ReturnType<PluginHandlerContext["paseo"]["providers"]["snapshot"]>>["entries"]
+>[number];
+
+type ProviderSnapshotModel = NonNullable<ProviderSnapshotEntry["models"]>[number];
+
+function getSelectableModels(entry: ProviderSnapshotEntry): ProviderSnapshotModel[] {
+  return (entry.models ?? []).filter((m) => m.isSelectable !== false);
+}
+
+function pickDefaultModel(entry: ProviderSnapshotEntry): ProviderSnapshotModel | null {
+  const selectable = getSelectableModels(entry);
+  if (selectable.length === 0) return null;
+  return selectable.find((m) => m.isDefault) ?? selectable[0]!;
+}
+
+function pickAutoSelection(
+  readyEntries: readonly ProviderSnapshotEntry[],
+): { providerSpec: string; label: string } | null {
+  const [defaultProviderId, defaultModelId] = DEFAULT_INVESTIGATOR_PROVIDER.split("/");
+  const preferredEntry = readyEntries.find((e) => e.provider === defaultProviderId);
+  if (preferredEntry && defaultModelId) {
+    const preferredModel = getSelectableModels(preferredEntry).find(
+      (m) => m.id === defaultModelId,
+    );
+    if (preferredModel) {
+      return {
+        providerSpec: DEFAULT_INVESTIGATOR_PROVIDER,
+        label: formatModelLabel(
+          preferredEntry.provider,
+          preferredModel.label || preferredModel.id,
+        ),
+      };
+    }
+  }
+
+  for (const entry of readyEntries) {
+    const def = pickDefaultModel(entry);
+    if (def) {
+      return {
+        providerSpec: `${entry.provider}/${def.id}`,
+        label: formatModelLabel(entry.provider, def.label || def.id),
+      };
+    }
+  }
+  return null;
 }
 
 function formatModelLabel(providerId: string, rawLabel: string): string {
@@ -49,8 +92,10 @@ export async function fetchInvestigatorOptions(
 
   try {
     const snap = await paseo.providers.snapshot();
-    for (const entry of snap.entries ?? []) {
-      if (!entry.enabled || entry.status !== "ready") continue;
+    const readyEntries = (snap.entries ?? []).filter((e) => e.enabled && e.status === "ready");
+    autoModelLabel = pickAutoSelection(readyEntries)?.label ?? null;
+
+    for (const entry of readyEntries) {
       const providerId = entry.provider;
       const modes = (entry.modes ?? []).map((m) => ({
         value: m.id,
@@ -66,7 +111,7 @@ export async function fetchInvestigatorOptions(
         }
       }
 
-      const models = (entry.models ?? []).filter((m) => m.isSelectable !== false);
+      const models = getSelectableModels(entry);
       if (models.length === 0) {
         if (!seen.has(providerId)) {
           seen.add(providerId);
@@ -80,11 +125,6 @@ export async function fetchInvestigatorOptions(
           if (!autoModelLabel) autoModelLabel = providerId;
         }
         continue;
-      }
-
-      const defaultModel = models.find((m) => m.isDefault) ?? models[0]!;
-      if (!autoModelLabel) {
-        autoModelLabel = formatModelLabel(providerId, defaultModel.label || defaultModel.id);
       }
 
       const shownOrder = new Map<string, number>(
@@ -162,13 +202,29 @@ async function resolveProvider(
   preferred: string,
   paseo: PluginHandlerContext["paseo"],
 ): Promise<string> {
-  if (preferred.trim().length > 0) return preferred.trim();
-  const available = await paseo.providers.listAvailable();
-  const first = available.providers.find((p) => p.available);
-  if (!first) {
-    throw new Error("No available agent provider found. Configure one under Settings -> Plugins -> Hogwatcher.");
+  const trimmed = preferred.trim();
+  if (trimmed.includes("/")) return trimmed;
+
+  const snap = await paseo.providers.snapshot();
+  const readyEntries = (snap.entries ?? []).filter((e) => e.enabled && e.status === "ready");
+
+  if (trimmed.length > 0) {
+    const matchedEntry = readyEntries.find((e) => e.provider === trimmed);
+    const defaultModel = matchedEntry ? pickDefaultModel(matchedEntry) : null;
+    if (matchedEntry && defaultModel) {
+      return `${matchedEntry.provider}/${defaultModel.id}`;
+    }
+    throw new Error(
+      `Provider "${trimmed}" has no available model. Pick a provider/model under Settings -> Plugins -> Hogwatcher.`,
+    );
   }
-  return first.provider;
+
+  const auto = pickAutoSelection(readyEntries);
+  if (auto) return auto.providerSpec;
+
+  throw new Error(
+    "No available agent model found. Configure one under Settings -> Plugins -> Hogwatcher.",
+  );
 }
 
 export async function spawnInvestigatorAgent(params: {
@@ -271,18 +327,35 @@ export async function spawnInvestigatorAgent(params: {
 
   const targetWorkspaceId = workspaceId ?? firstProc.workspaceId;
   const workspaces = await listAllWorkspaces(paseo);
-  if (targetWorkspaceId && workspaces.has(targetWorkspaceId)) {
-    const handle = await paseo.workspaces.ref(targetWorkspaceId).agents.create({
+  const procCwd = matched.find((entry) => entry.cwd)?.cwd ?? null;
+  const targetWs = targetWorkspaceId ? workspaces.get(targetWorkspaceId) : undefined;
+  const cwdMatchesTargetWs =
+    !procCwd || !targetWs?.directory || isInsideWorkspaceDir(procCwd, targetWs);
+
+  if (targetWs && cwdMatchesTargetWs) {
+    const handle = await paseo.workspaces.ref(targetWs.id).agents.create({
       config: agentConfig,
       title,
       prompt: lines.join("\n"),
     });
-    return { agentId: handle.id, workspaceId: handle.workspaceId ?? targetWorkspaceId };
+    return { agentId: handle.id, workspaceId: handle.workspaceId ?? targetWs.id };
+  }
+
+  if (procCwd) {
+    const cwdMatch = matchWorkspaceByCwd(procCwd, [...workspaces.values()]);
+    if (cwdMatch?.kind === "workspace") {
+      const handle = await paseo.workspaces.ref(cwdMatch.workspace.id).agents.create({
+        config: agentConfig,
+        title,
+        prompt: lines.join("\n"),
+      });
+      return { agentId: handle.id, workspaceId: handle.workspaceId ?? cwdMatch.workspace.id };
+    }
   }
 
   const handle = await paseo.agents.create({
     config: agentConfig,
-    cwd: firstProc.cwd ?? homedir(),
+    cwd: procCwd ?? targetWs?.directory ?? homedir(),
     title,
     prompt: lines.join("\n"),
   });

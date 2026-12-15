@@ -1,6 +1,6 @@
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import { execCommand } from "@getpaseo/plugin/server";
-import { formatElapsedHms } from "../../shared/format";
+import { collectUniquePorts, formatElapsedHms } from "../../shared/format";
 import type { ProcessRef, ProcessStateFlag } from "../../shared/process-monitor";
 import { classifyPosixStateFlag, stopPosixProcess } from "./posix";
 import { summarizeCommandLine } from "./paths";
@@ -359,7 +359,7 @@ export function createLinuxInspector(): ProcessInspector {
           }
 
           map.set(ref.pid, {
-            listeningPorts: [...ports].sort(),
+            listeningPorts: collectUniquePorts(ports),
             lastOutputAgoSeconds:
               newestMtime > 0 ? Math.max(0, Math.floor((nowMs - newestMtime) / 1000)) : null,
           });

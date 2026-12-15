@@ -1,7 +1,7 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
-import { formatCpu, formatMemory } from "../../shared/format";
+import { formatCpu, formatMemory, setBoundedMapEntry } from "../../shared/format";
 import {
   type ProcessSnapshot,
   processInvestigatorOptionsRpc,
@@ -65,14 +65,34 @@ function selectFooterSummary(data: ProcessSnapshot): FooterSnapshotSummary {
   return { trailingText, hasLingering: lingering > 0 };
 }
 
-export function useProcessSnapshot(fastPolling: boolean) {
+function isLatchFresh(
+  entry: BadgeVisibilityLatch | undefined,
+  settingsKey: string,
+  nowMs: number,
+): entry is BadgeVisibilityLatch {
+  return (
+    entry !== undefined &&
+    entry.settingsKey === settingsKey &&
+    nowMs - entry.checkedAtMs < WORKSPACE_BADGE_VISIBILITY_INTERVAL_MS
+  );
+}
+
+function useProcessSnapshotQuery<T = ProcessSnapshot>(options: {
+  fastPolling?: boolean;
+  select?: (data: ProcessSnapshot) => T;
+}) {
   const fetchSnapshot = useRpc(processSnapshotRpc);
   return useQuery({
     queryKey: QUERY_KEY,
     queryFn: () => fetchSnapshot({ forceRefresh: false }),
-    refetchInterval: fastPolling ? 4000 : 15000,
+    refetchInterval: options.fastPolling ? 4000 : 15000,
     staleTime: 2500,
+    ...(options.select ? { select: options.select } : {}),
   });
+}
+
+export function useProcessSnapshot(fastPolling: boolean) {
+  return useProcessSnapshotQuery({ fastPolling });
 }
 
 export function useInvestigatorOptions(enabled = true) {
@@ -86,14 +106,7 @@ export function useInvestigatorOptions(enabled = true) {
 }
 
 export function useFooterSnapshotSummary(): FooterSnapshotSummary {
-  const fetchSnapshot = useRpc(processSnapshotRpc);
-  const { data } = useQuery({
-    queryKey: QUERY_KEY,
-    queryFn: () => fetchSnapshot({ forceRefresh: false }),
-    refetchInterval: 15000,
-    staleTime: 2500,
-    select: selectFooterSummary,
-  });
+  const { data } = useProcessSnapshotQuery({ select: selectFooterSummary });
   return data ?? EMPTY_FOOTER;
 }
 
@@ -106,7 +119,6 @@ export function useWorkspaceBadgeSummary(
   },
 ): WorkspaceBadgeSummary {
   const { showUsage, minMemoryMb, minCpuPercent } = options;
-  const fetchSnapshot = useRpc(processSnapshotRpc);
   const select = useCallback(
     (data: ProcessSnapshot): RawBadgeEvaluation => {
       if (!data.capabilities.supported) return UNSUPPORTED_RAW_BADGE;
@@ -157,22 +169,12 @@ export function useWorkspaceBadgeSummary(
     [workspaceId, showUsage, minMemoryMb, minCpuPercent],
   );
 
-  const { data: raw } = useQuery({
-    queryKey: QUERY_KEY,
-    queryFn: () => fetchSnapshot({ forceRefresh: false }),
-    refetchInterval: 15000,
-    staleTime: 2500,
-    select,
-  });
+  const { data: raw } = useProcessSnapshotQuery({ select });
 
   const settingsKey = `${minMemoryMb}:${minCpuPercent}`;
   const [latched, setLatched] = useState<{ showMemory: boolean; showCpu: boolean }>(() => {
     const existing = badgeVisibilityByWorkspace.get(workspaceId);
-    if (
-      existing &&
-      existing.settingsKey === settingsKey &&
-      Date.now() - existing.checkedAtMs < WORKSPACE_BADGE_VISIBILITY_INTERVAL_MS
-    ) {
+    if (isLatchFresh(existing, settingsKey, Date.now())) {
       return { showMemory: existing.showMemory, showCpu: existing.showCpu };
     }
     return { showMemory: false, showCpu: false };
@@ -186,39 +188,34 @@ export function useWorkspaceBadgeSummary(
       return;
     }
 
+    const syncLatched = (next: { showMemory: boolean; showCpu: boolean }) => {
+      setLatched((curr) =>
+        curr.showMemory === next.showMemory && curr.showCpu === next.showCpu
+          ? curr
+          : { showMemory: next.showMemory, showCpu: next.showCpu },
+      );
+    };
+
     const nowMs = Date.now();
     const prev = badgeVisibilityByWorkspace.get(workspaceId);
-    if (
-      prev &&
-      prev.settingsKey === settingsKey &&
-      nowMs - prev.checkedAtMs < WORKSPACE_BADGE_VISIBILITY_INTERVAL_MS
-    ) {
-      setLatched((curr) =>
-        curr.showMemory === prev.showMemory && curr.showCpu === prev.showCpu
-          ? curr
-          : { showMemory: prev.showMemory, showCpu: prev.showCpu },
-      );
+    if (isLatchFresh(prev, settingsKey, nowMs)) {
+      syncLatched(prev);
       return;
     }
 
-    if (badgeVisibilityByWorkspace.has(workspaceId)) {
-      badgeVisibilityByWorkspace.delete(workspaceId);
-    } else if (badgeVisibilityByWorkspace.size >= WORKSPACE_BADGE_LATCH_MAX) {
-      const oldest = badgeVisibilityByWorkspace.keys().next().value;
-      if (oldest !== undefined) badgeVisibilityByWorkspace.delete(oldest);
-    }
     const nextEntry: BadgeVisibilityLatch = {
       settingsKey,
       checkedAtMs: nowMs,
       showMemory: raw.wantsMemory,
       showCpu: raw.wantsCpu,
     };
-    badgeVisibilityByWorkspace.set(workspaceId, nextEntry);
-    setLatched((curr) =>
-      curr.showMemory === nextEntry.showMemory && curr.showCpu === nextEntry.showCpu
-        ? curr
-        : { showMemory: nextEntry.showMemory, showCpu: nextEntry.showCpu },
+    setBoundedMapEntry(
+      badgeVisibilityByWorkspace,
+      workspaceId,
+      nextEntry,
+      WORKSPACE_BADGE_LATCH_MAX,
     );
+    syncLatched(nextEntry);
   }, [
     workspaceId,
     settingsKey,

@@ -1,4 +1,8 @@
 import type { ProcessRef } from "../../shared/process-monitor";
+import {
+  collectBulkIdleProcesses,
+  collectBulkResidualProcesses,
+} from "../../shared/process-monitor/scope";
 import type { ProcessInspector } from "../platform/types";
 import { sameProcessIdentity } from "./attribution";
 import type { SnapshotBundle } from "./snapshot";
@@ -27,21 +31,12 @@ export async function executeStop(params: {
   const resolvedTargets: ProcessRef[] = [];
 
   if (scope === "residual") {
-    for (const session of snapshot.data.lingeringSessions) {
-      if (session.unknown) continue;
-      for (const proc of session.processes) {
-        if (!proc.bulkStoppable) continue;
-        resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
-      }
+    for (const proc of collectBulkResidualProcesses(snapshot.data.lingeringSessions)) {
+      resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
     }
   } else if (scope === "idle") {
-    for (const ws of snapshot.data.activeWorkspaces) {
-      for (const tab of ws.tabs) {
-        for (const proc of tab.processes) {
-          if (!proc.stale || !proc.bulkStoppable) continue;
-          resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
-        }
-      }
+    for (const proc of collectBulkIdleProcesses(snapshot.data.activeWorkspaces)) {
+      resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
     }
   } else {
     for (const target of targets ?? []) {

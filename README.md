@@ -1,63 +1,75 @@
-# Paseo-Hogwatcher
+# Paseo Hogwatcher
 
-Paseo plugin that tracks CPU and memory usage by Paseo session and workspace, highlights residual or idle background processes, and lets you inspect or stop them.
+A Paseo plugin that tracks RAM, CPU, and uptime per workspace, flags residual or idle processes, and lets you inspect or kill them.
 
-![Hogwatcher Session Processes modal](assets/screenshot-en.png)
+Use this plugin if you run Paseo on macOS or Linux and want to spot runaway dev servers, orphaned processes, or high-RAM workspaces.
 
-## What it does
+- **You want Paseo itself rather than a plugin:** see [paseo.sh](https://paseo.sh).
+- **You need Windows process attribution:** see [win32.ts](server/platform/win32.ts) for current status (unsupported).
 
-- **Daemon process inspection**:
-  - **macOS**: reads processes via `ps` (`lstart`, stats, `eww` env) and `lsof` (cwd, TCP ports, log age, POSIX states), skipping `launchd` services in cwd fallback.
-  - **Linux**: reads `/proc` directly with no external binaries, skipping distinct systemd `.service` units in cwd fallback.
-  - **Windows**: currently reports unsupported until per-process session environment and working directory attribution are available.
-- **Session Processes modal & screen** (`Cmd+Opt+Shift+P` / `Ctrl+Alt+Shift+P`, Command Center, or Sidebar footer):
-  - **Scope bar**: filter by **All**, **Project**, **Workspace**, or **Session** with scoped header totals and scope-safe bulk stop.
-  - **Residual Processes**: verified archived/closed sessions pinned at the top with per-session **Stop** and a **Stop all** menu (**Residual** immediate, **Idle** confirmed). Unrecognized sessions and cwd-only matches are never bulk-stopped.
-  - **Active workspaces & process-tree units**: grouped by project and workspace, sortable by **Memory** or **CPU**, with collapsible supervisor + child units (with listening port indicators and parent-before-child Stop), **Open** to focus an agent tab, and **Process Details** (with full command copy, OS-aware terminal inspect command copy, and one-click **Whitelist Process**).
-  - **Idle detection**: flags quiet/hung processes via delta CPU, two-sample hung I/O, `SIGSTOP` (`T`), zombies (`Z`), and log age. Exempts active TCP listeners and parent wrappers, interactive prompt shells, live attached MCP/LSP servers, direct agent roots, and configured patterns (including `port:<n>` rules).
-  - **Investigate with agent**: confirmation modal with model picker that starts an agent to advise keep or stop.
-- **Sidebar footer & workspace badges**: total memory and residual count in the footer, plus clickable memory/CPU and lingering badges per workspace (visibility updates every 3 minutes to keep sidebar height stable).
-- **Opt-in agent tool (`hogwatcher_processes`)**: off by default; exposes read-only, workspace-scoped process lookup to interactive agents.
-- **Settings -> Plugins -> Hogwatcher**: idle threshold, newline-separated exempt/hide pattern editors (supporting `port:<n>`), badge memory/CPU thresholds, agent tool toggle, and investigator model/mode/thinking pickers.
+## Install in Paseo
 
-## Requirements
-
-- Paseo `>=0.20.2`
-- macOS (`ps`, `lsof`) or Linux (`/proc`)
-
-## Local development
+Requires Paseo `>=0.20.2` on macOS or Linux.
 
 ```bash
-pnpm install
-pnpm run typecheck
-pnpm test
-paseo plugin install /absolute/path/to/paseo-hogwatcher
-paseo plugin reload hogwatcher
-paseo plugin ls hogwatcher
+paseo plugin add git:echochamber/paseo-hogwatcher --ref main   # Install the latest release from GitHub
 ```
 
-## Branching & releases
+![Hogwatcher Processes modal](assets/screenshot-annotated-en.png)
 
-- `dev` (default branch): unstable integration branch, squash-only PRs.
-- `main`: stable release branch, merge-commit-only PRs from `dev` (or `release/*`).
-- **CI** (`.github/workflows/ci.yml`): runs typecheck, unit tests, React Native boundary checks, `OVERVIEW.md` validation, and `npm pack` checks on PRs and pushes.
-- **Prepare Release** (`.github/workflows/prepare-release.yml`): manual `workflow_dispatch` helper (or run `scripts/release.sh`) to open a version-bump PR into `dev` or open the `dev -> main` release PR.
-- **Release** (`.github/workflows/release.yml`): runs on push to `main`. Creates the `v<version>` tag, GitHub Release, and tarball when `package.json`'s version is untagged (plus optional npm publish when `NPM_TOKEN` is set).
+## What Hogwatcher tracks
 
-Release helper commands:
+Open the process monitor with `Cmd+Opt+Shift+P` (`Ctrl+Alt+Shift+P`), the Command Center, or the sidebar footer.
+
+- **Residual processes:** Pins processes from closed or archived sessions at the top with inline Kill and bulk Kill all.
+- **Active workspaces and process groups:** Groups processes by repo and workspace, sorts by RAM, CPU, or Time, and drills into multi-process groups.
+- **Process details and allowlist:** Shows full command copy, shell inspect command, ports, POSIX state, attribution source, and one-click allowlist rules.
+- **Idle detection and Explain:** Flags quiet or hung processes while exempting listeners and live shells; Explain spawns a read-only agent to advise.
+- **Sidebar badges and agent tool:** Shows per-workspace RAM, CPU, and residual badges in the sidebar, plus an opt-in `hogwatcher_processes` tool.
+
+![Hogwatcher sidebar badges and footer](assets/screenshot-sidebar-annotated-en.png)
+
+![Hogwatcher Process Details view](assets/screenshot-details-annotated-en.png)
+
+## Platform support
+
+Process inspection runs in the Paseo daemon using native OS tools.
+
+| OS | Data source | Notes |
+| --- | --- | --- |
+| macOS | `ps` and `lsof` | Reads env, cwd, TCP ports, and states; skips `launchd` services. |
+| Linux | `/proc` | Reads `/proc` directly with no external tools; skips systemd services. |
+| Windows | Unsupported | Reports unsupported until session env and cwd attribution are available. |
+
+## Develop locally
+
+Install dependencies, run checks, and reload the plugin from your checkout.
 
 ```bash
-scripts/release.sh --status          # check dev vs main, tag state, and CI
-scripts/release.sh --bump patch      # open a version bump PR into dev
-scripts/release.sh --watch           # open dev -> main release PR and watch it
+pnpm install                                     # Install dev dependencies
+pnpm run typecheck                               # Run TypeScript typecheck
+pnpm test                                        # Run parser and classifier unit tests
+paseo plugin install /path/to/paseo-hogwatcher   # Register your local checkout in Paseo
+paseo plugin reload hogwatcher                   # Reload client and server bundles after edits
 ```
 
-Install the latest stable release directly from Git:
+## Branching and releases
+
+Changes land on `dev` by squash merge and promote to `main` to cut a release.
+
+<details>
+<summary>Release helper commands</summary>
 
 ```bash
-paseo plugin add git:echochamber/paseo-hogwatcher --ref main
+scripts/release.sh --status       # Check dev vs main, tag state, and CI
+scripts/release.sh --bump patch   # Open a version-bump PR into dev
+scripts/release.sh --watch        # Open the dev-to-main release PR and watch it
 ```
 
-## License
+</details>
 
-Apache-2.0
+- [Plugin overview](OVERVIEW.md): Paseo plugin registry description.
+- [CI workflow](.github/workflows/ci.yml): Typecheck, unit tests, React Native boundary checks, and tarball validation.
+- [Apache-2.0 License](LICENSE): License terms.
+
+<!-- Built by noslop from README.noslop.json. Edit the plan, then run: readme build README.noslop.json -->

@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { execCommand } from "@getpaseo/plugin/server";
+import { collectUniquePorts } from "../../shared/format";
 import type { ProcessRef, ProcessStateFlag } from "../../shared/process-monitor";
 import { summarizeCommandLine, tokenizeCommandLine } from "./paths";
 import { classifyPosixStateFlag, stopPosixProcess } from "./posix";
@@ -189,7 +190,7 @@ export function parseLsofListeningPorts(stdout: string): Map<number, string[]> {
       if (portMatch) ports.add(`:${portMatch[1]}`);
     }
     if (ports.size > 0) {
-      result.set(pid, [...ports].sort());
+      result.set(pid, collectUniquePorts(ports));
     }
   }
   return result;

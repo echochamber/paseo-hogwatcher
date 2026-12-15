@@ -21,13 +21,33 @@ import { hasTextSelectionWeb } from "../web";
 import {
   type BreadcrumbItem,
   DetailRow,
+  ExplainButton,
   HierarchyBreadcrumb,
+  HoverMenuRow,
+  InfoTooltip,
+  InlineStopButton,
+  NativeTooltip,
   QuietButton,
   type ThemeColors,
   attributionLabel,
   pluralize,
   tabIconName,
 } from "./components";
+
+function formatProcessState(state: string, stateFlag: ProcessItem["stateFlag"]): string {
+  const lead = state.trim().charAt(0).toUpperCase();
+  const labelByCode: Record<string, string> = {
+    R: "running",
+    S: "sleeping",
+    I: "idle",
+    T: "suspended",
+    U: "uninterruptible I/O",
+    D: "uninterruptible I/O",
+    Z: "zombie",
+  };
+  const desc = stateFlag ?? labelByCode[lead];
+  return desc ? `${state} (${desc})` : state;
+}
 
 export interface ProcessHierarchy {
   projectName: string | null;
@@ -65,6 +85,7 @@ function buildProcessCrumbs(target: ProcessHierarchy): BreadcrumbItem[] {
 
 function CommandBox({
   label,
+  infoTooltip,
   text,
   copied,
   copyTooltip,
@@ -74,6 +95,7 @@ function CommandBox({
   trailingHeader,
 }: {
   label: string;
+  infoTooltip?: string;
   text: string;
   copied: boolean;
   copyTooltip: string;
@@ -114,31 +136,35 @@ function CommandBox({
           gap: 8,
         }}
       >
-        {onCollapse ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Collapse commands"
-            onPress={onCollapse}
-            style={{ flex: 1 }}
-          >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+          {onCollapse ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Collapse commands"
+              onPress={onCollapse}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                {label}
+              </Text>
+            </Pressable>
+          ) : (
             <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
               {label}
             </Text>
-          </Pressable>
-        ) : (
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-            {label}
-          </Text>
-        )}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          )}
+          {infoTooltip ? <InfoTooltip tooltip={infoTooltip} colors={colors} /> : null}
           <HoverIconButton
             icon={copied ? "Check" : "Copy"}
             tooltip={copyTooltip}
             colors={colors}
             onPress={onCopy}
           />
-          {trailingHeader}
         </View>
+        {trailingHeader ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {trailingHeader}
+          </View>
+        ) : null}
       </View>
       {onCollapse ? (
         <Pressable
@@ -164,10 +190,26 @@ export interface InvestigateConfirmTarget {
   targetLabel: string;
 }
 
+export function processInvestigateKey(pid: number): string {
+  return `pid:${pid}`;
+}
+
+export function buildProcessInvestigateTarget(
+  proc: Pick<ProcessItem, "pid" | "startedAtMs" | "command">,
+  hierarchy: Pick<ProcessHierarchy, "workspaceId" | "sessionTitle">,
+): InvestigateConfirmTarget {
+  return {
+    key: processInvestigateKey(proc.pid),
+    targets: [{ pid: proc.pid, startedAtMs: proc.startedAtMs }],
+    workspaceId: hierarchy.workspaceId,
+    sessionTitle: hierarchy.sessionTitle,
+    targetLabel: proc.command,
+  };
+}
+
 function HoverIconButton({
   icon,
   tooltip,
-  align = "right",
   colors,
   onPress,
 }: {
@@ -177,15 +219,11 @@ function HoverIconButton({
   colors: ThemeColors;
   onPress: () => void;
 }) {
-  const [hovered, setHovered] = useState(false);
-
   return (
-    <View style={{ position: "relative", zIndex: hovered ? 40 : 1 }}>
+    <NativeTooltip title={tooltip}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={tooltip}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
         onPress={onPress}
       >
         {({ pressed }) => (
@@ -206,30 +244,239 @@ function HoverIconButton({
           </View>
         )}
       </Pressable>
+    </NativeTooltip>
+  );
+}
 
-      {hovered ? (
-        <View
-          pointerEvents="none"
+export function ProcessDetailsView({
+  target,
+  capabilities,
+  stopping,
+  investigating,
+  backLabel = "Back",
+  colors,
+  onBack,
+  onInvestigate,
+  onWhitelist,
+  onEditWhitelist,
+  onStop,
+}: {
+  target: ProcessDetailTarget;
+  capabilities: PlatformCapabilities | null;
+  stopping: boolean;
+  investigating: boolean;
+  backLabel?: string;
+  colors: ThemeColors;
+  onBack: () => void;
+  onInvestigate: (target: InvestigateConfirmTarget) => void;
+  onWhitelist: (target: ProcessDetailTarget) => void;
+  onEditWhitelist: () => void;
+  onStop: (target: ProcessDetailTarget) => void;
+}) {
+  const [copiedKind, setCopiedKind] = useState<"command" | "inspect" | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toast = useToast();
+
+  const stopVerb = capabilities?.gracefulStop === false ? "End" : "Kill";
+  const isZombie = target.proc.stateFlag === "zombie";
+  const fullCommand = target.proc.fullCommand || target.proc.command || "";
+  const inspectCommand = buildInspectProcessCommand(target.proc.pid, capabilities?.platform);
+
+  useEffect(() => {
+    setCopiedKind(null);
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  }, [target.proc.pid, target.proc.startedAtMs]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  async function handleCopy(kind: "command" | "inspect", text: string, label: string) {
+    try {
+      await copyText(text);
+      setCopiedKind(kind);
+      toast.show(`Copied ${label}`, { variant: "success" });
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedKind((prev) => (prev === kind ? null : prev));
+      }, 1500);
+    } catch {
+      toast.error(`Could not copy ${label}.`);
+    }
+  }
+
+  return (
+    <View style={{ gap: 14 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingBottom: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+        }}
+      >
+        <QuietButton
+          icon="ArrowLeft"
+          iconPosition="left"
+          label={backLabel}
+          colors={colors}
+          onPress={onBack}
+        />
+        <Text
+          numberOfLines={1}
           style={{
-            position: "absolute",
-            bottom: "100%",
-            ...(align === "right" ? { right: 0 } : { left: 0 }),
-            marginBottom: 6,
-            minWidth: Math.ceil(tooltip.length * 6.5) + 18,
-            paddingHorizontal: 8,
-            paddingVertical: 5,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: colors.surface1,
-            zIndex: 50,
+            flex: 1,
+            minWidth: 0,
+            color: colors.foreground,
+            fontSize: 12.5,
+            fontWeight: "600",
           }}
         >
-          <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11 }}>
-            {tooltip}
-          </Text>
+          Process Details
+        </Text>
+      </View>
+
+      <HierarchyBreadcrumb colors={colors} crumbs={buildProcessCrumbs(target)} />
+
+      <View style={{ gap: 8 }}>
+        <CommandBox
+          label="Command"
+          infoTooltip="Command that started this process."
+          text={fullCommand}
+          copied={copiedKind === "command"}
+          copyTooltip="Copy process command"
+          colors={colors}
+          onCopy={() => void handleCopy("command", fullCommand, "process command")}
+        />
+
+        <CommandBox
+          label="Inspect"
+          infoTooltip="Run this in a shell to see process details"
+          text={inspectCommand}
+          copied={copiedKind === "inspect"}
+          copyTooltip="Copy shell inspect command"
+          colors={colors}
+          onCopy={() => void handleCopy("inspect", inspectCommand, "inspect command")}
+        />
+      </View>
+
+      <View>
+        <DetailRow label="PID" value={String(target.proc.pid)} mono colors={colors} />
+        <DetailRow label="PPID (parent)" value={String(target.proc.ppid)} mono colors={colors} />
+        <DetailRow label="RAM" value={formatMemory(target.proc.rssKb)} colors={colors} />
+        <DetailRow label="CPU" value={formatCpu(target.proc.cpuPercent)} colors={colors} />
+        <DetailRow label="Uptime" value={target.proc.elapsed} mono colors={colors} />
+        {capabilities?.state !== false && target.proc.state ? (
+          <DetailRow
+            label="State"
+            value={formatProcessState(target.proc.state, target.proc.stateFlag)}
+            tone={target.proc.stateFlag ? "warning" : "default"}
+            mono
+            colors={colors}
+          />
+        ) : null}
+        {target.proc.stale && target.proc.staleLabel ? (
+          <DetailRow
+            label="Flag"
+            value={target.proc.staleLabel}
+            tone="warning"
+            colors={colors}
+          />
+        ) : null}
+        {capabilities?.ports !== false && target.proc.listeningPorts.length > 0 ? (
+          <DetailRow
+            label="Ports"
+            value={target.proc.listeningPorts.map(normalizePortNumber).join(", ")}
+            mono
+            colors={colors}
+          />
+        ) : null}
+        {capabilities?.outputAge !== false && target.proc.lastOutputAgoSeconds !== null ? (
+          <DetailRow
+            label="Last log output"
+            value={formatOutputAge(target.proc.lastOutputAgoSeconds)}
+            colors={colors}
+          />
+        ) : null}
+        <DetailRow
+          label="Tracked via"
+          value={attributionLabel(target.proc.attribution)}
+          colors={colors}
+        />
+        {target.proc.detached ? (
+          <DetailRow label="Detached" value="Yes" tone="warning" colors={colors} />
+        ) : null}
+        {target.proc.matchedExemptPattern ? (
+          <DetailRow
+            label="Allowlisted"
+            value={target.proc.matchedExemptPattern}
+            mono
+            colors={colors}
+          />
+        ) : null}
+      </View>
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          paddingTop: 4,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {target.proc.matchedExemptPattern ? (
+            <QuietButton
+              label="Allowlist"
+              size="md"
+              colors={colors}
+              onPress={onEditWhitelist}
+            />
+          ) : target.isLingering || target.proc.stale ? (
+            <QuietButton
+              label="Allowlist"
+              size="md"
+              colors={colors}
+              onPress={() => onWhitelist(target)}
+            />
+          ) : null}
         </View>
-      ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <ExplainButton
+            targetLabel={target.proc.command}
+            size="md"
+            disabled={investigating}
+            colors={colors}
+            onPress={() => onInvestigate(buildProcessInvestigateTarget(target.proc, target))}
+          />
+          {!isZombie ? (
+            <InlineStopButton
+              stopVerb={stopVerb}
+              targetLabel={target.proc.command}
+              iconOnly={false}
+              size="md"
+              tone={target.isLingering ? "danger" : "default"}
+              disabled={stopping}
+              colors={colors}
+              onConfirm={() => onStop(target)}
+            />
+          ) : null}
+        </View>
+      </View>
     </View>
   );
 }
@@ -257,11 +504,10 @@ export function ProcessDetailsModal({
   onWhitelist: (target: ProcessDetailTarget) => void;
   onEditWhitelist: () => void;
 }) {
-  const [commandExpanded, setCommandExpanded] = useState(false);
   const [copiedKind, setCopiedKind] = useState<"command" | "inspect" | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toast = useToast();
-  const stopVerb = capabilities?.gracefulStop === false ? "End" : "Stop";
+  const stopVerb = capabilities?.gracefulStop === false ? "End" : "Kill";
   const isZombie = target?.proc.stateFlag === "zombie";
   const fullCommand = target?.proc.fullCommand || target?.proc.command || "";
   const inspectCommand = target
@@ -269,7 +515,6 @@ export function ProcessDetailsModal({
     : "";
 
   useEffect(() => {
-    setCommandExpanded(false);
     setCopiedKind(null);
     if (copiedTimerRef.current) {
       clearTimeout(copiedTimerRef.current);
@@ -317,103 +562,38 @@ export function ProcessDetailsModal({
           <View style={{ gap: 14 }}>
             <HierarchyBreadcrumb colors={colors} crumbs={buildProcessCrumbs(target)} />
 
-            {commandExpanded ? (
-              <View style={{ gap: 8 }}>
-                <CommandBox
-                  label="Command"
-                  text={fullCommand}
-                  copied={copiedKind === "command"}
-                  copyTooltip="Copy process command"
-                  colors={colors}
-                  onCopy={() => void handleCopy("command", fullCommand, "process command")}
-                  onCollapse={() => setCommandExpanded(false)}
-                  trailingHeader={
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel="Collapse commands"
-                      onPress={() => setCommandExpanded(false)}
-                      style={{ padding: 2 }}
-                    >
-                      <Icon name="ChevronUp" size={14} color={colors.foregroundMuted} />
-                    </Pressable>
-                  }
-                />
+            <View style={{ gap: 8 }}>
+              <CommandBox
+                label="Command"
+                infoTooltip="Command that started this process."
+                text={fullCommand}
+                copied={copiedKind === "command"}
+                copyTooltip="Copy process command"
+                colors={colors}
+                onCopy={() => void handleCopy("command", fullCommand, "process command")}
+              />
 
-                <CommandBox
-                  label="Inspect in terminal"
-                  text={inspectCommand}
-                  copied={copiedKind === "inspect"}
-                  copyTooltip="Copy terminal inspect command"
-                  colors={colors}
-                  onCopy={() => void handleCopy("inspect", inspectCommand, "terminal command")}
-                />
-              </View>
-            ) : (
-              <View
-                style={{
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface1,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 8,
-                  padding: 10,
-                }}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Expand commands"
-                  onPress={() => setCommandExpanded(true)}
-                  style={{ flex: 1 }}
-                >
-                  {({ pressed }) => (
-                    <Text
-                      numberOfLines={2}
-                      style={{
-                        color: colors.foreground,
-                        fontSize: 12,
-                        fontFamily: MONO_FONT,
-                        opacity: pressed ? 0.78 : 1,
-                      }}
-                    >
-                      {target.proc.command}
-                    </Text>
-                  )}
-                </Pressable>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <HoverIconButton
-                    icon={copiedKind === "command" ? "Check" : "Copy"}
-                    tooltip="Copy process command"
-                    colors={colors}
-                    onPress={() => void handleCopy("command", fullCommand, "process command")}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Expand commands"
-                    onPress={() => setCommandExpanded(true)}
-                    style={{ padding: 2 }}
-                  >
-                    <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
-                  </Pressable>
-                </View>
-              </View>
-            )}
+              <CommandBox
+                label="Inspect"
+                infoTooltip="Run this in a shell to see process details"
+                text={inspectCommand}
+                copied={copiedKind === "inspect"}
+                copyTooltip="Copy shell inspect command"
+                colors={colors}
+                onCopy={() => void handleCopy("inspect", inspectCommand, "inspect command")}
+              />
+            </View>
 
             <View>
               <DetailRow label="PID" value={String(target.proc.pid)} mono colors={colors} />
-              <DetailRow label="Parent PID" value={String(target.proc.ppid)} mono colors={colors} />
-              <DetailRow label="Memory" value={formatMemory(target.proc.rssKb)} colors={colors} />
+              <DetailRow label="PPID (parent)" value={String(target.proc.ppid)} mono colors={colors} />
+              <DetailRow label="RAM" value={formatMemory(target.proc.rssKb)} colors={colors} />
               <DetailRow label="CPU" value={formatCpu(target.proc.cpuPercent)} colors={colors} />
               <DetailRow label="Uptime" value={target.proc.elapsed} mono colors={colors} />
               {capabilities?.state !== false && target.proc.state ? (
                 <DetailRow
                   label="State"
-                  value={
-                    target.proc.stateFlag
-                      ? `${target.proc.state} (${target.proc.stateFlag})`
-                      : target.proc.state
-                  }
+                  value={formatProcessState(target.proc.state, target.proc.stateFlag)}
                   tone={target.proc.stateFlag ? "warning" : "default"}
                   mono
                   colors={colors}
@@ -429,7 +609,7 @@ export function ProcessDetailsModal({
               ) : null}
               {capabilities?.ports !== false && target.proc.listeningPorts.length > 0 ? (
                 <DetailRow
-                  label="Listening ports"
+                  label="Ports"
                   value={target.proc.listeningPorts.map(normalizePortNumber).join(", ")}
                   mono
                   colors={colors}
@@ -452,7 +632,7 @@ export function ProcessDetailsModal({
               ) : null}
               {target.proc.matchedExemptPattern ? (
                 <DetailRow
-                  label="Whitelisted"
+                  label="Allowlisted"
                   value={target.proc.matchedExemptPattern}
                   mono
                   colors={colors}
@@ -472,40 +652,38 @@ export function ProcessDetailsModal({
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                 {target.proc.matchedExemptPattern ? (
                   <QuietButton
-                    label="Edit Whitelist"
+                    label="Allowlist"
+                    size="md"
                     colors={colors}
                     onPress={onEditWhitelist}
                   />
                 ) : target.isLingering || target.proc.stale ? (
                   <QuietButton
-                    label="Whitelist Process"
+                    label="Allowlist"
+                    size="md"
                     colors={colors}
                     onPress={() => onWhitelist(target)}
                   />
                 ) : null}
               </View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <QuietButton
-                  label="Investigate"
+                <ExplainButton
+                  targetLabel={target.proc.command}
+                  size="md"
                   disabled={investigating}
                   colors={colors}
-                  onPress={() =>
-                    onInvestigate({
-                      key: `pid:${target.proc.pid}`,
-                      targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
-                      workspaceId: target.workspaceId,
-                      sessionTitle: target.sessionTitle,
-                      targetLabel: target.proc.command,
-                    })
-                  }
+                  onPress={() => onInvestigate(buildProcessInvestigateTarget(target.proc, target))}
                 />
                 {!isZombie ? (
-                  <QuietButton
-                    label={stopVerb}
+                  <InlineStopButton
+                    stopVerb={stopVerb}
+                    targetLabel={target.proc.command}
+                    iconOnly={false}
+                    size="md"
                     tone={target.isLingering ? "danger" : "default"}
                     disabled={stopping}
                     colors={colors}
-                    onPress={() => onStop(target)}
+                    onConfirm={() => onStop(target)}
                   />
                 ) : null}
               </View>
@@ -557,8 +735,8 @@ export function InvestigateConfirmModal({
 
   return (
     <Modal
-      title="Investigate with agent?"
-      icon={<Icon name="Search" size={18} color={colors.foreground} />}
+      title="Explain with agent?"
+      icon={<Icon name="Sparkles" size={18} color={colors.foreground} />}
       open={target !== null}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
@@ -621,7 +799,12 @@ export function InvestigateConfirmModal({
                     borderRadius: 7,
                     borderWidth: 1,
                     borderColor: colors.border,
-                    backgroundColor: colors.surface1,
+                    backgroundColor: colors.surface2,
+                    shadowColor: "#000000",
+                    shadowOpacity: 0.35,
+                    shadowRadius: 12,
+                    shadowOffset: { width: 0, height: 6 },
+                    elevation: 8,
                     maxHeight: 200,
                     overflow: "hidden",
                   }}
@@ -635,43 +818,32 @@ export function InvestigateConfirmModal({
                     ].map((option, idx) => {
                       const isSelected = selectedProvider === option.value;
                       return (
-                        <Pressable
+                        <HoverMenuRow
                           key={option.value || "__default__"}
-                          accessibilityRole="button"
+                          active={isSelected}
+                          hoverColor={colors.surface1}
+                          borderTop={idx > 0}
+                          borderColor={colors.border}
+                          paddingLeft={10}
+                          paddingRight={10}
+                          paddingVertical={8}
                           onPress={() => onSelectProvider(option.value)}
                         >
-                          {({ pressed }) => (
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 8,
-                                paddingHorizontal: 10,
-                                paddingVertical: 8,
-                                borderTopWidth: idx > 0 ? 1 : 0,
-                                borderTopColor: colors.border,
-                                backgroundColor:
-                                  isSelected || pressed ? colors.surface2 : "transparent",
-                              }}
-                            >
-                              <Text
-                                numberOfLines={1}
-                                style={{
-                                  color: colors.foreground,
-                                  fontSize: 12,
-                                  fontWeight: isSelected ? "600" : "400",
-                                  flex: 1,
-                                }}
-                              >
-                                {option.label}
-                              </Text>
-                              {isSelected ? (
-                                <Icon name="Check" size={13} color={colors.foreground} />
-                              ) : null}
-                            </View>
-                          )}
-                        </Pressable>
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: colors.foreground,
+                              fontSize: 12,
+                              fontWeight: isSelected ? "600" : "400",
+                              flex: 1,
+                            }}
+                          >
+                            {option.label}
+                          </Text>
+                          {isSelected ? (
+                            <Icon name="Check" size={13} color={colors.foreground} />
+                          ) : null}
+                        </HoverMenuRow>
                       );
                     })}
                   </ScrollView>
@@ -779,7 +951,7 @@ export function StopIdleConfirmModal({
           >
             <QuietButton label="Cancel" colors={colors} onPress={onClose} />
             <QuietButton
-              label={`${gracefulStop ? "Stop" : "End"} ${idleProcesses.length} idle`}
+              label={`${gracefulStop ? "Kill" : "End"} ${idleProcesses.length} idle`}
               tone="danger"
               disabled={busy}
               colors={colors}
@@ -821,7 +993,7 @@ export function WhitelistProcessModal({
 
   return (
     <Modal
-      title="Whitelist Process"
+      title="Allowlist Process"
       icon={<Icon name="ShieldCheck" size={18} color={colors.foreground} />}
       open={target !== null}
       onOpenChange={(nextOpen) => {
@@ -843,7 +1015,7 @@ export function WhitelistProcessModal({
                 }}
               >
                 <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                  Added to whitelist
+                  Added to allowlist
                 </Text>
                 <Text
                   selectable
@@ -875,7 +1047,7 @@ export function WhitelistProcessModal({
                         fontWeight: "600",
                       }}
                     >
-                      Edit Whitelist in Settings
+                      Edit Allowlist in Settings
                     </Text>
                   </View>
                 )}

@@ -1,5 +1,10 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { roundCpu } from "../../shared/format";
+import {
+  addBoundedSetEntry,
+  compareByMetric,
+  roundCpu,
+  setBoundedMapEntry,
+} from "../../shared/format";
 import type {
   AgentProcessGroup,
   ProcessItem,
@@ -54,28 +59,32 @@ interface CachedResolvedAgent {
   fetchedAtMs: number;
 }
 
-function addBoundedId(set: Set<string>, id: string): void {
-  if (set.has(id)) {
-    set.delete(id);
-  } else if (set.size >= MAX_TRACKED_ENDED_IDS) {
-    const oldest = set.values().next().value;
-    if (oldest !== undefined) set.delete(oldest);
-  }
-  set.add(id);
+function toAgentMeta(a: {
+  id: string;
+  workspaceId?: string | null;
+  title?: string | null;
+  status: string;
+  archivedAt?: string | null;
+}): AgentMeta {
+  return {
+    id: a.id,
+    workspaceId: a.workspaceId ?? null,
+    title: a.title || `Session ${a.id.slice(0, 8)}`,
+    status: a.status,
+    archivedAt: a.archivedAt ?? null,
+  };
 }
 
-function setBoundedResolvedAgent(
-  cache: Map<string, CachedResolvedAgent>,
-  id: string,
-  entry: CachedResolvedAgent,
-): void {
-  if (cache.has(id)) {
-    cache.delete(id);
-  } else if (cache.size >= MAX_CACHED_RESOLVED_AGENTS) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+function getOrCreateTabMap(
+  byWorkspace: Map<string, Map<string, AgentProcessGroup>>,
+  wsId: string,
+): Map<string, AgentProcessGroup> {
+  let wsTabs = byWorkspace.get(wsId);
+  if (!wsTabs) {
+    wsTabs = new Map();
+    byWorkspace.set(wsId, wsTabs);
   }
-  cache.set(id, entry);
+  return wsTabs;
 }
 
 async function listAllPages<T>(
@@ -139,14 +148,7 @@ async function listAllAgents(
 
   const map = new Map<string, AgentMeta>();
   for (const entry of entries) {
-    const a = entry.agent;
-    map.set(a.id, {
-      id: a.id,
-      workspaceId: a.workspaceId ?? null,
-      title: a.title || `Session ${a.id.slice(0, 8)}`,
-      status: a.status,
-      archivedAt: a.archivedAt ?? null,
-    });
+    map.set(entry.agent.id, toAgentMeta(entry.agent));
   }
   return map;
 }
@@ -154,12 +156,12 @@ async function listAllAgents(
 function addProcessToGroup(
   map: Map<string, AgentProcessGroup>,
   key: string,
-  create: () => AgentProcessGroup,
+  create: () => Omit<AgentProcessGroup, "staleCount" | "cpuPercent" | "rssKb" | "processes">,
   row: ProcessItem,
 ): AgentProcessGroup {
   let group = map.get(key);
   if (!group) {
-    group = create();
+    group = { ...create(), staleCount: 0, cpuPercent: 0, rssKb: 0, processes: [] };
     map.set(key, group);
   }
   group.cpuPercent = roundCpu(group.cpuPercent + row.cpuPercent);
@@ -188,7 +190,7 @@ export class SnapshotService {
   ) {}
 
   markAgentEnded(agentId: string): void {
-    addBoundedId(this.knownEndedAgentIds, agentId);
+    addBoundedSetEntry(this.knownEndedAgentIds, agentId, MAX_TRACKED_ENDED_IDS);
     this.resolvedAgentCache.delete(agentId);
     this.invalidate();
   }
@@ -202,7 +204,7 @@ export class SnapshotService {
   }
 
   markWorkspaceArchived(workspaceId: string): void {
-    addBoundedId(this.knownArchivedWorkspaceIds, workspaceId);
+    addBoundedSetEntry(this.knownArchivedWorkspaceIds, workspaceId, MAX_TRACKED_ENDED_IDS);
     this.invalidate();
   }
 
@@ -335,30 +337,29 @@ export class SnapshotService {
           try {
             const refreshed = await paseo.agents.ref(id).refresh();
             if (refreshed?.agent) {
-              const a = refreshed.agent;
-              const meta: AgentMeta = {
-                id: a.id,
-                workspaceId: a.workspaceId ?? null,
-                title: a.title || `Session ${a.id.slice(0, 8)}`,
-                status: a.status,
-                archivedAt: a.archivedAt ?? null,
-              };
-              agents.set(a.id, meta);
-              setBoundedResolvedAgent(this.resolvedAgentCache, id, {
-                meta,
-                fetchedAtMs: scanStartMs,
-              });
+              const meta = toAgentMeta(refreshed.agent);
+              agents.set(meta.id, meta);
+              setBoundedMapEntry(
+                this.resolvedAgentCache,
+                id,
+                { meta, fetchedAtMs: scanStartMs },
+                MAX_CACHED_RESOLVED_AGENTS,
+              );
             } else {
-              setBoundedResolvedAgent(this.resolvedAgentCache, id, {
-                meta: null,
-                fetchedAtMs: scanStartMs,
-              });
+              setBoundedMapEntry(
+                this.resolvedAgentCache,
+                id,
+                { meta: null, fetchedAtMs: scanStartMs },
+                MAX_CACHED_RESOLVED_AGENTS,
+              );
             }
           } catch {
-            setBoundedResolvedAgent(this.resolvedAgentCache, id, {
-              meta: null,
-              fetchedAtMs: scanStartMs,
-            });
+            setBoundedMapEntry(
+              this.resolvedAgentCache,
+              id,
+              { meta: null, fetchedAtMs: scanStartMs },
+              MAX_CACHED_RESOLVED_AGENTS,
+            );
           }
         }),
       );
@@ -606,10 +607,6 @@ export class SnapshotService {
               status: statusLabel,
               lingering: true,
               unknown: false,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -630,10 +627,6 @@ export class SnapshotService {
               status: "unknown",
               lingering: false,
               unknown: true,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -642,13 +635,8 @@ export class SnapshotService {
 
         if (agent && !positivelyEndedAgent) {
           const wsId = item.workspaceId ?? agent.workspaceId ?? "unknown";
-          let wsTabs = activeTabsByWorkspace.get(wsId);
-          if (!wsTabs) {
-            wsTabs = new Map();
-            activeTabsByWorkspace.set(wsId, wsTabs);
-          }
           addProcessToGroup(
-            wsTabs,
+            getOrCreateTabMap(activeTabsByWorkspace, wsId),
             item.agentId,
             () => ({
               id: item.agentId!,
@@ -660,10 +648,6 @@ export class SnapshotService {
               status: agent.status,
               lingering: false,
               unknown: false,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -675,14 +659,9 @@ export class SnapshotService {
       const wsId = item.workspaceId ?? "unknown";
       if (isSharedFolder) {
         sharedProjectByWsId.set(wsId, item.sharedProjectName ?? null);
-        let wsTabs = activeTabsByWorkspace.get(wsId);
-        if (!wsTabs) {
-          wsTabs = new Map();
-          activeTabsByWorkspace.set(wsId, wsTabs);
-        }
         const groupKey = `shared-cwd:${wsId}`;
         addProcessToGroup(
-          wsTabs,
+          getOrCreateTabMap(activeTabsByWorkspace, wsId),
           groupKey,
           () => ({
             id: groupKey,
@@ -694,10 +673,6 @@ export class SnapshotService {
             status: null,
             lingering: false,
             unknown: false,
-            staleCount: 0,
-            cpuPercent: 0,
-            rssKb: 0,
-            processes: [],
           }),
           processRow,
         );
@@ -721,10 +696,6 @@ export class SnapshotService {
               status: "archived",
               lingering: true,
               unknown: false,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -742,10 +713,6 @@ export class SnapshotService {
               status: "unknown",
               lingering: false,
               unknown: true,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -753,14 +720,9 @@ export class SnapshotService {
         continue;
       }
 
-      let wsTabs = activeTabsByWorkspace.get(wsId);
-      if (!wsTabs) {
-        wsTabs = new Map();
-        activeTabsByWorkspace.set(wsId, wsTabs);
-      }
       const groupKey = item.attribution === "cwd" ? `cwd:${wsId}` : `terminal:${wsId}`;
       addProcessToGroup(
-        wsTabs,
+        getOrCreateTabMap(activeTabsByWorkspace, wsId),
         groupKey,
         () => ({
           id: groupKey,
@@ -772,22 +734,19 @@ export class SnapshotService {
           status: null,
           lingering: false,
           unknown: false,
-          staleCount: 0,
-          cpuPercent: 0,
-          rssKb: 0,
-          processes: [],
         }),
         processRow,
       );
     }
 
+    const byMemory = compareByMetric("memory");
     const lingeringSessions = [...lingeringMap.values()]
-      .map((g) => ({ ...g, processes: g.processes.sort((a, b) => b.rssKb - a.rssKb) }))
-      .sort((a, b) => b.rssKb - a.rssKb);
+      .map((g) => ({ ...g, processes: g.processes.sort(byMemory) }))
+      .sort(byMemory);
 
     const unknownSessions = [...unknownMap.values()]
-      .map((g) => ({ ...g, processes: g.processes.sort((a, b) => b.rssKb - a.rssKb) }))
-      .sort((a, b) => b.rssKb - a.rssKb);
+      .map((g) => ({ ...g, processes: g.processes.sort(byMemory) }))
+      .sort(byMemory);
 
     const lingeringCountByWorkspace = new Map<string, number>();
     for (const session of lingeringSessions) {
@@ -802,8 +761,8 @@ export class SnapshotService {
     for (const [wsId, tabMap] of activeTabsByWorkspace) {
       const ws = workspaces.get(wsId);
       const tabs = [...tabMap.values()]
-        .map((tab) => ({ ...tab, processes: tab.processes.sort((a, b) => b.rssKb - a.rssKb) }))
-        .sort((a, b) => b.rssKb - a.rssKb);
+        .map((tab) => ({ ...tab, processes: tab.processes.sort(byMemory) }))
+        .sort(byMemory);
       const wsCpu = roundCpu(tabs.reduce((sum, t) => sum + t.cpuPercent, 0));
       const wsRss = tabs.reduce((sum, t) => sum + t.rssKb, 0);
       const wsCount = tabs.reduce((sum, t) => sum + t.processes.length, 0);
@@ -823,7 +782,7 @@ export class SnapshotService {
         tabs,
       });
     }
-    activeWorkspaces.sort((a, b) => b.rssKb - a.rssKb);
+    activeWorkspaces.sort(byMemory);
 
     const completedAtMs = Date.now();
     const bundle: SnapshotBundle = {
