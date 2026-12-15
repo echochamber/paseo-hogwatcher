@@ -1,67 +1,83 @@
 import {
+  type PluginButtonRegistration,
   type PluginClientContext,
   type PluginSidebarItemProps,
   type PluginSurfaceProps,
   type PluginWorkspaceRowBadgeItemProps,
   useRpc,
   useSettings,
+  useWorkspaces,
 } from "@getpaseo/plugin/client";
 import {
   Icon,
   Modal,
   ScrollView,
   SidebarRow,
+  TextInput,
   useToast,
   WorkspaceRowBadge,
 } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Platform, Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
 import {
-  type AgentProcessGroup,
-  type InvestigatorOption,
-  type ProcessItem,
+  formatCpu,
+  formatMemory,
+  splitPatternLines,
+} from "../../shared/format";
+import {
+  DEFAULT_HOGWATCHER_SETTINGS,
   type ProcessRef,
-  type WorkspaceProcessGroup,
   hogwatcherSettings,
   processInvestigateRpc,
-  processInvestigatorOptionsRpc,
   processKillRpc,
 } from "../../shared/process-monitor";
 import {
   type ProcessScope,
+  type ProjectWorkspaceGroup,
   buildScopeOptions,
+  collectBulkIdleProcesses,
+  collectBulkResidualProcesses,
+  filterScopeOptions,
   filterSnapshotByScope,
+  groupWorkspacesByProject,
   isSameScope,
+  matchesSession,
+  sortAgentGroups,
 } from "../../shared/process-monitor/scope";
-import { MONO_FONT } from "../ui/mono";
-import { attachNativeHoverTitle } from "../web";
+import { groupProcessUnits } from "../../shared/process-monitor/units";
 import {
+  HoverMenuRow,
+  InfoTooltip,
   MetricColumns,
+  NativeTooltip,
   QuietButton,
-  QuietIconButton,
   StatBlock,
   type ThemeColors,
+  TooltipThemeProvider,
   pluralize,
-  tabIconName,
 } from "./components";
 import {
   type InvestigateConfirmTarget,
-  InvestigateConfirmModal,
   type ProcessDetailTarget,
-  ProcessDetailsModal,
-  type ProcessHierarchy,
+  ProcessDetailsView,
   StopIdleConfirmModal,
+  WhitelistProcessModal,
 } from "./modals";
 import {
-  formatCpu,
-  formatMemory,
+  type DrillUnitSelection,
+  ProcessUnitDetailView,
+  ProjectGroupCard,
+  SessionCard,
+  type SortMode,
+  type StopRequest,
+} from "./process-rows";
+import { BadgeThresholdSelects, requestOpenWhitelistEditor } from "./settings";
+import {
   useFooterSnapshotSummary,
   useForceRefreshProcessSnapshot,
   useProcessSnapshot,
   useWorkspaceBadgeSummary,
 } from "./use-snapshot";
-
-type SortMode = "memory" | "cpu";
 
 export interface OpenModalOptions {
   scope?: ProcessScope;
@@ -76,14 +92,6 @@ export function requestProcessMonitorModal(options?: OpenModalOptions): boolean 
   if (!open) return false;
   open(options);
   return true;
-}
-
-interface ProjectGroup {
-  key: string;
-  projectName: string | null;
-  workspaces: WorkspaceProcessGroup[];
-  rssKb: number;
-  cpuPercent: number;
 }
 
 function SessionProcessesBody({
@@ -101,39 +109,42 @@ function SessionProcessesBody({
 }) {
   const [sortMode, setSortMode] = useState<SortMode>("memory");
   const [scope, setScope] = useState<ProcessScope>(() => initialOptions?.scope ?? { kind: "all" });
+  const [lingeringOnly, setLingeringOnly] = useState(false);
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [scopeQuery, setScopeQuery] = useState("");
+  const [quickSettingsOpen, setQuickSettingsOpen] = useState(false);
+  const scopeSearchInputRef = useRef<NativeTextInput | null>(null);
+  const previousScopeFocusRef = useRef<{ focus?: () => void; isConnected?: boolean } | null>(null);
+  const wasScopeMenuOpenRef = useRef(false);
   const [expandedLingering, setExpandedLingering] = useState<Record<string, boolean>>({});
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>(() =>
     initialOptions?.expandWorkspaceId ? { [initialOptions.expandWorkspaceId]: true } : {},
   );
   const [expandedTabs, setExpandedTabs] = useState<Record<string, boolean>>({});
+  const [drilledUnit, setDrilledUnit] = useState<DrillUnitSelection | null>(null);
   const [stoppingPids, setStoppingPids] = useState<Set<number>>(new Set());
   const [investigatingKey, setInvestigatingKey] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const [detailTarget, setDetailTarget] = useState<ProcessDetailTarget | null>(null);
-  const [confirmTarget, setConfirmTarget] = useState<InvestigateConfirmTarget | null>(null);
+  const [whitelistTarget, setWhitelistTarget] = useState<ProcessDetailTarget | null>(null);
+  const [savingWhitelist, setSavingWhitelist] = useState(false);
+  const [savedWhitelistPattern, setSavedWhitelistPattern] = useState<string | null>(null);
   const [stopMenuOpen, setStopMenuOpen] = useState(false);
-  const [residualInfoOpen, setResidualInfoOpen] = useState(false);
   const [confirmStopIdleOpen, setConfirmStopIdleOpen] = useState(false);
-  const [selectedProvider, setSelectedProvider] = useState<string>("");
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [investigatorOptions, setInvestigatorOptions] = useState<{
-    defaultProvider: string;
-    options: InvestigatorOption[];
-  }>({ defaultProvider: "", options: [] });
-  const [loadingOptions, setLoadingOptions] = useState(false);
 
   const { data, isLoading, error } = useProcessSnapshot(true);
+  const settings = useSettings(hogwatcherSettings);
   const forceRefresh = useForceRefreshProcessSnapshot();
   const stopProcesses = useRpc(processKillRpc);
   const investigateProcesses = useRpc(processInvestigateRpc);
-  const fetchInvestigatorOptions = useRpc(processInvestigatorOptionsRpc);
   const toast = useToast();
 
   useEffect(() => {
     setScope(initialOptions?.scope ?? { kind: "all" });
     setScopeMenuOpen(false);
+    setStopMenuOpen(false);
+    setDrilledUnit(null);
     if (initialOptions?.expandWorkspaceId) {
       setExpandedWorkspaces((prev) => ({ ...prev, [initialOptions.expandWorkspaceId!]: true }));
     }
@@ -154,96 +165,93 @@ function SessionProcessesBody({
 
   const scoped = useMemo(() => (data ? filterSnapshotByScope(data, scope) : null), [data, scope]);
   const scopeOptions = useMemo(() => (data ? buildScopeOptions(data) : []), [data]);
+  const filteredScopeOptions = useMemo(
+    () => filterScopeOptions(scopeOptions, scopeQuery),
+    [scopeOptions, scopeQuery],
+  );
 
-  const sortedLingering = useMemo(() => {
-    if (!scoped) return [];
-    const cmp =
-      sortMode === "cpu"
-        ? (a: { cpuPercent: number }, b: { cpuPercent: number }) => b.cpuPercent - a.cpuPercent
-        : (a: { rssKb: number }, b: { rssKb: number }) => b.rssKb - a.rssKb;
-    return [...scoped.lingeringSessions]
-      .map((session) => ({ ...session, processes: [...session.processes].sort(cmp) }))
-      .sort(cmp);
-  }, [scoped, sortMode]);
+  useEffect(() => {
+    const wasOpen = wasScopeMenuOpenRef.current;
+    wasScopeMenuOpenRef.current = scopeMenuOpen;
 
-  const sortedUnknown = useMemo(() => {
-    if (!scoped) return [];
-    const cmp =
-      sortMode === "cpu"
-        ? (a: { cpuPercent: number }, b: { cpuPercent: number }) => b.cpuPercent - a.cpuPercent
-        : (a: { rssKb: number }, b: { rssKb: number }) => b.rssKb - a.rssKb;
-    return [...scoped.unknownSessions]
-      .map((session) => ({ ...session, processes: [...session.processes].sort(cmp) }))
-      .sort(cmp);
-  }, [scoped, sortMode]);
-
-  const projectGroups = useMemo<ProjectGroup[]>(() => {
-    if (!scoped) return [];
-    const cmp =
-      sortMode === "cpu"
-        ? (a: { cpuPercent: number }, b: { cpuPercent: number }) => b.cpuPercent - a.cpuPercent
-        : (a: { rssKb: number }, b: { rssKb: number }) => b.rssKb - a.rssKb;
-
-    const sortedWorkspaces = [...scoped.activeWorkspaces]
-      .map((ws) => ({
-        ...ws,
-        tabs: [...ws.tabs]
-          .map((tab) => ({ ...tab, processes: [...tab.processes].sort(cmp) }))
-          .sort(cmp),
-      }))
-      .sort(cmp);
-
-    const byProject = new Map<string, ProjectGroup>();
-    for (const ws of sortedWorkspaces) {
-      const key = ws.projectName ?? `__standalone__:${ws.workspaceId}`;
-      let group = byProject.get(key);
-      if (!group) {
-        group = {
-          key,
-          projectName: ws.projectName,
-          workspaces: [],
-          rssKb: 0,
-          cpuPercent: 0,
-        };
-        byProject.set(key, group);
+    if (scopeMenuOpen && !wasOpen) {
+      setScopeQuery("");
+      const frame =
+        typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(() => scopeSearchInputRef.current?.focus?.())
+          : null;
+      if (frame === null) {
+        scopeSearchInputRef.current?.focus?.();
       }
-      group.workspaces.push(ws);
-      group.rssKb += ws.rssKb;
-      group.cpuPercent += ws.cpuPercent;
+      return () => {
+        if (frame !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(frame);
+        }
+      };
     }
 
-    return [...byProject.values()].sort(cmp);
-  }, [scoped, sortMode]);
-
-  const bulkResidualRefs = useMemo<ProcessRef[]>(() => {
-    const refs: ProcessRef[] = [];
-    for (const session of sortedLingering) {
-      for (const proc of session.processes) {
-        if (proc.bulkStoppable) refs.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
-      }
-    }
-    return refs;
-  }, [sortedLingering]);
-
-  const bulkResidualCount = bulkResidualRefs.length;
-
-  const bulkIdleProcesses = useMemo(() => {
-    if (!scoped) return [];
-    const list: ProcessItem[] = [];
-    for (const ws of scoped.activeWorkspaces) {
-      for (const tab of ws.tabs) {
-        for (const proc of tab.processes) {
-          if (proc.stale && proc.bulkStoppable) list.push(proc);
+    if (!scopeMenuOpen && wasOpen) {
+      setScopeQuery("");
+      const prev = previousScopeFocusRef.current;
+      previousScopeFocusRef.current = null;
+      if (prev && prev.isConnected !== false) {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => prev.focus?.());
+        } else {
+          prev.focus?.();
         }
       }
     }
-    return list;
-  }, [scoped]);
+  }, [scopeMenuOpen]);
+
+  const sortedLingering = useMemo(
+    () => (scoped ? sortAgentGroups(scoped.lingeringSessions, sortMode) : []),
+    [scoped, sortMode],
+  );
+
+  const sortedUnknown = useMemo(
+    () => (scoped ? sortAgentGroups(scoped.unknownSessions, sortMode) : []),
+    [scoped, sortMode],
+  );
+
+  const projectGroups = useMemo<ProjectWorkspaceGroup[]>(() => {
+    if (!scoped) return [];
+    const sortedWorkspaces = scoped.activeWorkspaces.map((ws) => ({
+      ...ws,
+      tabs: sortAgentGroups(ws.tabs, sortMode),
+    }));
+    return groupWorkspacesByProject(sortedWorkspaces, sortMode);
+  }, [scoped, sortMode]);
+
+  const bulkResidualRefs = useMemo<ProcessRef[]>(
+    () =>
+      collectBulkResidualProcesses(sortedLingering).map((proc) => ({
+        pid: proc.pid,
+        startedAtMs: proc.startedAtMs,
+      })),
+    [sortedLingering],
+  );
+
+  const bulkResidualCount = bulkResidualRefs.length;
+
+  const bulkIdleProcesses = useMemo(
+    () => (scoped ? collectBulkIdleProcesses(scoped.activeWorkspaces) : []),
+    [scoped],
+  );
+
+  const settingsValues =
+    settings.status === "ready" ? settings.values : DEFAULT_HOGWATCHER_SETTINGS;
+  const settingsSaveError = settings.status === "ready" ? settings.saveError : null;
+  useEffect(() => {
+    if (settingsSaveError) toast.error(settingsSaveError);
+  }, [settingsSaveError, toast]);
 
   const gracefulStop = data?.capabilities.gracefulStop !== false;
-  const stopVerb = gracefulStop ? "Stop" : "End";
+  const stopVerb = gracefulStop ? "Kill" : "End";
 
   async function handleRefresh() {
+    setScopeMenuOpen(false);
+    setStopMenuOpen(false);
     setRefreshing(true);
     try {
       await forceRefresh();
@@ -254,601 +262,276 @@ function SessionProcessesBody({
     }
   }
 
-  async function handleStop(params: {
-    scope: "pids" | "residual" | "idle";
-    targets?: ProcessRef[];
-    label: string;
-  }) {
-    const trackedPids = (params.targets ?? []).map((t) => t.pid);
-    if (trackedPids.length > 0) {
-      setStoppingPids((prev) => new Set([...prev, ...trackedPids]));
-    }
-    try {
-      const result = await stopProcesses({
-        scope: params.scope,
-        ...(params.targets ? { targets: params.targets } : {}),
-      });
-      if (result.stopped.length > 0) {
-        toast.show(
-          `${gracefulStop ? "Stopped" : "Ended"} ${pluralize(result.stopped.length, "process", "processes")} (${params.label})`,
-          { variant: "success" },
-        );
-      }
-      if (result.stillRunning.length > 0) {
-        toast.show(
-          `Signaled ${pluralize(result.stillRunning.length, "process", "processes")}, still running`,
-          { variant: "warning" },
-        );
-      }
-      if (result.failed.length > 0) {
-        toast.error(
-          `Could not stop ${pluralize(result.failed.length, "process", "processes")}: ${result.failed[0]?.error ?? "unknown error"}`,
-        );
-      }
-      await forceRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not stop process.");
-    } finally {
+  const handleStop = useCallback(
+    async (params: StopRequest) => {
+      const trackedPids = (params.targets ?? []).map((t) => t.pid);
       if (trackedPids.length > 0) {
-        setStoppingPids((prev) => {
-          const next = new Set(prev);
-          for (const pid of trackedPids) next.delete(pid);
-          return next;
-        });
+        setStoppingPids((prev) => new Set([...prev, ...trackedPids]));
       }
-    }
+      try {
+        const result = await stopProcesses({
+          scope: params.scope,
+          ...(params.targets ? { targets: params.targets } : {}),
+        });
+        if (result.stopped.length > 0) {
+          toast.show(
+            `${gracefulStop ? "Killed" : "Ended"} ${pluralize(result.stopped.length, "process", "processes")} (${params.label})`,
+            { variant: "success" },
+          );
+        }
+        if (result.stillRunning.length > 0) {
+          toast.show(
+            `Signaled ${pluralize(result.stillRunning.length, "process", "processes")}, still running`,
+            { variant: "warning" },
+          );
+        }
+        if (result.failed.length > 0) {
+          toast.error(
+            `Could not stop ${pluralize(result.failed.length, "process", "processes")}: ${result.failed[0]?.error ?? "unknown error"}`,
+          );
+        }
+        await forceRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not stop process.");
+      } finally {
+        if (trackedPids.length > 0) {
+          setStoppingPids((prev) => {
+            const next = new Set(prev);
+            for (const pid of trackedPids) next.delete(pid);
+            return next;
+          });
+        }
+      }
+    },
+    [stopProcesses, gracefulStop, toast, forceRefresh],
+  );
+
+  const handleOpenAgent = useCallback(
+    async (agentId: string) => {
+      const target = client.composers({ agentId })[0];
+      if (!target) {
+        toast.error("Agent tab is not available on this host.");
+        return;
+      }
+      try {
+        onCloseParent?.();
+        await target.focus();
+      } catch {
+        toast.error("Could not focus agent tab.");
+      }
+    },
+    [client, onCloseParent, toast],
+  );
+
+  const handleInvestigate = useCallback(
+    async (target: InvestigateConfirmTarget) => {
+      if (target.targets.length === 0) return;
+      setInvestigatingKey(target.key);
+      try {
+        const result = await investigateProcesses({
+          targets: target.targets,
+          workspaceId: target.workspaceId ?? null,
+          sessionTitle: target.sessionTitle,
+        });
+        toast.show("Started explain agent", { variant: "success" });
+        setDetailTarget(null);
+        onCloseParent?.();
+        const composer = client.composers({ agentId: result.agentId })[0];
+        if (composer) {
+          await composer.focus().catch(() => {});
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not start explain agent.");
+      } finally {
+        setInvestigatingKey(null);
+      }
+    },
+    [client, investigateProcesses, onCloseParent, toast],
+  );
+
+  function openWhitelistSettings() {
+    setWhitelistTarget(null);
+    setSavedWhitelistPattern(null);
+    setDetailTarget(null);
+    onCloseParent?.();
+    requestOpenWhitelistEditor();
+    client.openSettings("hogwatcher");
   }
 
-  async function handleOpenAgent(agentId: string) {
-    const target = client.composers({ agentId })[0];
-    if (!target) {
-      toast.error("Agent tab is not available on this host.");
+  async function handleAddWhitelistRule(pattern: string) {
+    const trimmed = pattern.trim();
+    if (!trimmed) return;
+    if (settings.status !== "ready") {
+      toast.error("Settings are still loading. Try again in a moment.");
       return;
     }
+    setSavingWhitelist(true);
     try {
-      onCloseParent?.();
-      await target.focus();
-    } catch {
-      toast.error("Could not focus agent tab.");
-    }
-  }
-
-  function openInvestigateConfirm(target: InvestigateConfirmTarget) {
-    setConfirmTarget(target);
-    setModelPickerOpen(false);
-    setSelectedProvider(investigatorOptions.defaultProvider);
-    setLoadingOptions(true);
-    void fetchInvestigatorOptions({})
-      .then((res) => {
-        setInvestigatorOptions(res);
-        setSelectedProvider(res.defaultProvider);
-      })
-      .catch(() => {})
-      .finally(() => {
-        setLoadingOptions(false);
-      });
-  }
-
-  async function handleConfirmInvestigate() {
-    if (!confirmTarget || confirmTarget.targets.length === 0) return;
-    const target = confirmTarget;
-    const chosenProvider = selectedProvider.trim();
-    setInvestigatingKey(target.key);
-    try {
-      const result = await investigateProcesses({
-        targets: target.targets,
-        workspaceId: target.workspaceId ?? null,
-        sessionTitle: target.sessionTitle,
-        ...(chosenProvider ? { provider: chosenProvider } : {}),
-      });
-      toast.show("Started investigator agent", { variant: "success" });
-      setConfirmTarget(null);
-      setDetailTarget(null);
-      onCloseParent?.();
-      const composer = client.composers({ agentId: result.agentId })[0];
-      if (composer) {
-        await composer.focus().catch(() => {});
+      const existingLines = splitPatternLines(settings.values.allowStalePatterns);
+      const alreadyPresent = existingLines.some(
+        (line) => line.toLowerCase() === trimmed.toLowerCase(),
+      );
+      const nextPatterns = alreadyPresent
+        ? existingLines.join("\n")
+        : [...existingLines, trimmed].join("\n");
+      const ok = await settings.save(
+        {
+          ...settings.values,
+          allowStalePatterns: nextPatterns,
+        },
+        settings.revision,
+      );
+      if (ok) {
+        setSavedWhitelistPattern(trimmed);
+        void forceRefresh().catch(() => {});
+      } else {
+        toast.error("Could not save allowlist rule.");
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not start investigator agent.");
+      toast.error(err instanceof Error ? err.message : "Could not save allowlist rule.");
     } finally {
-      setInvestigatingKey(null);
+      setSavingWhitelist(false);
     }
   }
 
-  function renderProcessRow(proc: ProcessItem, context: ProcessHierarchy) {
-    const busy = stoppingPids.has(proc.pid);
-    const investigateKey = `pid:${proc.pid}`;
-    const investigating = investigatingKey === investigateKey;
-    const isZombie = proc.stateFlag === "zombie";
+  const handleToggleLingering = useCallback(
+    (sessionId: string, currentExpanded: boolean) => {
+      setExpandedLingering((prev) => ({ ...prev, [sessionId]: !currentExpanded }));
+    },
+    [],
+  );
 
-    return (
-      <View
-        key={`${proc.pid}:${proc.startedAtMs}`}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          paddingVertical: 5,
-        }}
-      >
-        <Pressable
-          ref={(node) => attachNativeHoverTitle(node, proc.fullCommand || proc.command)}
-          accessibilityRole="button"
-          accessibilityLabel={`View details for ${proc.command}`}
-          onPress={() => setDetailTarget({ proc, ...context })}
-          style={{ flex: 1, minWidth: 0, gap: 2 }}
-        >
-          {({ pressed }) => (
-            <View style={{ opacity: pressed ? 0.72 : 1, gap: 2 }}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: colors.foreground,
-                  fontSize: 12,
-                  fontFamily: MONO_FONT,
-                }}
-              >
-                {proc.command}
-              </Text>
-              {proc.stale && proc.staleLabel ? (
-                <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 11 }}>
-                  {proc.staleLabel}
-                </Text>
-              ) : null}
-            </View>
-          )}
-        </Pressable>
+  const handleToggleWorkspace = useCallback((workspaceId: string, currentExpanded: boolean) => {
+    setExpandedWorkspaces((prev) => ({ ...prev, [workspaceId]: !currentExpanded }));
+  }, []);
 
-        <MetricColumns
-          memory={formatMemory(proc.rssKb)}
-          cpu={formatCpu(proc.cpuPercent)}
-          compact={compact}
-          colors={colors}
-          secondaryAction={
-            <QuietIconButton
-              icon="Search"
-              label={`Investigate ${proc.command} with agent`}
-              disabled={investigatingKey !== null}
-              colors={colors}
-              onPress={() =>
-                openInvestigateConfirm({
-                  key: investigateKey,
-                  targets: [{ pid: proc.pid, startedAtMs: proc.startedAtMs }],
-                  workspaceId: context.workspaceId,
-                  sessionTitle: context.sessionTitle,
-                  targetLabel: proc.command,
-                })
-              }
-            />
-          }
-          action={
-            !isZombie ? (
-              <QuietButton
-                label={investigating ? "..." : stopVerb}
-                tone={context.isLingering ? "danger" : "default"}
-                disabled={busy || investigating}
-                colors={colors}
-                onPress={() =>
-                  void handleStop({
-                    scope: "pids",
-                    targets: [{ pid: proc.pid, startedAtMs: proc.startedAtMs }],
-                    label: proc.command,
-                  })
-                }
-              />
-            ) : undefined
-          }
-        />
-      </View>
-    );
-  }
+  const handleToggleTab = useCallback((tabId: string, currentExpanded: boolean) => {
+    setExpandedTabs((prev) => ({ ...prev, [tabId]: !currentExpanded }));
+  }, []);
 
-  function renderSessionCard(session: AgentProcessGroup, isUnknown: boolean) {
-    const refs: ProcessRef[] = session.processes.map((p) => ({
-      pid: p.pid,
-      startedAtMs: p.startedAtMs,
-    }));
-    const anyBusy = refs.some((r) => stoppingPids.has(r.pid));
-    const defaultExpanded =
-      (scope.kind === "session" && (session.id === scope.sessionId || session.agentId === scope.sessionId)) ||
-      (scope.kind === "workspace" && session.workspaceId === scope.workspaceId);
-    const isExpanded = expandedLingering[session.id] ?? defaultExpanded;
+  const handleDrillUnit = useCallback((selection: DrillUnitSelection) => {
+    setScopeMenuOpen(false);
+    setStopMenuOpen(false);
+    setDrilledUnit(selection);
+  }, []);
 
-    return (
-      <View
-        key={`session-${session.id}`}
-        style={{
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: colors.border,
-          borderLeftWidth: isUnknown ? 1 : 3,
-          borderLeftColor: isUnknown ? colors.border : colors.statusWarning,
-          backgroundColor: colors.surface1,
-          paddingVertical: 10,
-          paddingHorizontal: 12,
-          gap: 8,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            onPress={() =>
-              setExpandedLingering((prev) => ({ ...prev, [session.id]: !isExpanded }))
-            }
-            style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}
-          >
-            <Icon
-              name={isExpanded ? "ChevronDown" : "ChevronRight"}
-              size={14}
-              color={colors.foregroundMuted}
-            />
-            <Icon name={tabIconName(session.kind)} size={14} color={colors.foregroundMuted} />
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text
-                numberOfLines={1}
-                style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}
-              >
-                {session.title}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: isUnknown ? colors.foregroundMuted : colors.statusWarning,
-                  fontSize: 11,
-                }}
-              >
-                {pluralize(session.processes.length, "process", "processes")}
-              </Text>
-            </View>
-          </Pressable>
+  const handleSelectProjectScope = useCallback((projectName: string) => {
+    setScope({ kind: "project", projectName });
+    setScopeMenuOpen(false);
+    setStopMenuOpen(false);
+    setDrilledUnit(null);
+  }, []);
 
-          <MetricColumns
-            memory={formatMemory(session.rssKb)}
-            cpu={formatCpu(session.cpuPercent)}
-            compact={compact}
-            colors={colors}
-            secondaryAction={
-              <QuietIconButton
-                icon="Search"
-                label={`Investigate ${session.title} with agent`}
-                disabled={investigatingKey !== null}
-                colors={colors}
-                onPress={() =>
-                  openInvestigateConfirm({
-                    key: `session:${session.id}`,
-                    targets: refs,
-                    workspaceId: session.workspaceId,
-                    sessionTitle: session.title,
-                    targetLabel: `${session.title} (${pluralize(session.processes.length, "process", "processes")})`,
-                  })
-                }
-              />
-            }
-            action={
-              !isUnknown ? (
-                <QuietButton
-                  label={stopVerb}
-                  tone="danger"
-                  disabled={anyBusy}
-                  colors={colors}
-                  onPress={() =>
-                    void handleStop({ scope: "pids", targets: refs, label: session.title })
-                  }
-                />
-              ) : undefined
-            }
-          />
-        </View>
+  const resolvedDrilledUnit = useMemo(() => {
+    if (!drilledUnit || !scoped) return null;
+    const allSessions = [
+      ...scoped.activeWorkspaces.flatMap((ws) => ws.tabs),
+      ...scoped.lingeringSessions,
+      ...scoped.unknownSessions,
+    ];
+    const session = allSessions.find((s) => s.id === drilledUnit.sessionId);
+    if (!session) return null;
+    const units = groupProcessUnits(session.processes, sortMode);
+    const unit = units.find((u) => u.key === drilledUnit.unitKey);
+    if (!unit) return null;
+    return {
+      unit,
+      context: drilledUnit.context,
+      agentId: drilledUnit.agentId ?? session.agentId,
+    };
+  }, [drilledUnit, scoped, sortMode]);
 
-        {isExpanded ? (
-          <View
-            style={{
-              borderTopWidth: 1,
-              borderTopColor: colors.border,
-              paddingTop: 6,
-              paddingLeft: 22,
-            }}
-          >
-            {session.processes.map((proc) =>
-              renderProcessRow(proc, {
-                projectName: null,
-                workspaceName: null,
-                workspaceId: session.workspaceId,
-                sessionTitle: session.title,
-                sessionKind: session.kind,
-                isLingering: !isUnknown,
-                isUnknown,
-              }),
-            )}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
+  useEffect(() => {
+    if (drilledUnit && scoped && !resolvedDrilledUnit) {
+      setDrilledUnit(null);
+    }
+  }, [drilledUnit, scoped, resolvedDrilledUnit]);
 
-  function renderExpandableTab(
-    tab: AgentProcessGroup,
-    ws: WorkspaceProcessGroup,
-    options?: { asWorkspaceRow?: boolean; hasTopDivider?: boolean },
-  ) {
-    const defaultExpanded =
-      scope.kind === "session" ||
-      (scope.kind === "workspace" && Boolean(options?.asWorkspaceRow));
-    const isExpanded = expandedTabs[tab.id] ?? defaultExpanded;
-    const isWorkspaceRow = options?.asWorkspaceRow ?? false;
-    const title = isWorkspaceRow ? ws.workspaceName : tab.title;
+  const anyExpanded = useMemo(() => {
+    if (!scoped) return false;
+    if (!lingeringOnly) {
+      for (let gIdx = 0; gIdx < projectGroups.length; gIdx += 1) {
+        const group = projectGroups[gIdx]!;
+        for (let wIdx = 0; wIdx < group.workspaces.length; wIdx += 1) {
+          const ws = group.workspaces[wIdx]!;
+          const isFirst = gIdx === 0 && wIdx === 0;
+          const defaultOpen = isFirst || scope.kind === "workspace" || scope.kind === "session";
+          const singleTab = ws.tabs.length === 1 ? ws.tabs[0]! : null;
+          const open = singleTab
+            ? (expandedTabs[singleTab.id] ?? defaultOpen)
+            : (expandedWorkspaces[ws.workspaceId] ?? defaultOpen);
+          if (open) return true;
+        }
+      }
+    }
+    const sessions = lingeringOnly ? sortedLingering : [...sortedLingering, ...sortedUnknown];
+    for (const session of sessions) {
+      const defaultOpen =
+        (scope.kind === "session" && matchesSession(session, scope.sessionId)) ||
+        (scope.kind === "workspace" && session.workspaceId === scope.workspaceId);
+      if (expandedLingering[session.id] ?? defaultOpen) return true;
+    }
+    return false;
+  }, [
+    scoped,
+    lingeringOnly,
+    projectGroups,
+    scope,
+    expandedTabs,
+    expandedWorkspaces,
+    sortedLingering,
+    sortedUnknown,
+    expandedLingering,
+  ]);
 
-    return (
-      <View
-        key={isWorkspaceRow ? `ws-${ws.workspaceId}` : `tab-${tab.id}`}
-        style={{
-          ...(options?.hasTopDivider
-            ? { borderTopWidth: 1, borderTopColor: colors.border, marginTop: 6, paddingTop: 10 }
-            : isWorkspaceRow
-              ? {}
-              : { paddingVertical: 6 }),
-          gap: 6,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setExpandedTabs((prev) => ({ ...prev, [tab.id]: !isExpanded }))}
-            style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}
-          >
-            <Icon
-              name={isExpanded ? "ChevronDown" : "ChevronRight"}
-              size={isWorkspaceRow ? 14 : 13}
-              color={colors.foregroundMuted}
-            />
-            <Icon
-              name={tabIconName(tab.kind)}
-              size={isWorkspaceRow ? 14 : 13}
-              color={colors.foregroundMuted}
-            />
-            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: colors.foreground,
-                  fontSize: 13,
-                  fontWeight: isWorkspaceRow ? "600" : "500",
-                }}
-              >
-                {title}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: tab.staleCount > 0 ? colors.statusWarning : colors.foregroundMuted,
-                  fontSize: 11,
-                }}
-              >
-                {pluralize(tab.processes.length, "process", "processes")}
-                {tab.staleCount > 0 ? `, ${tab.staleCount} idle` : ""}
-              </Text>
-            </View>
-          </Pressable>
+  const handleToggleExpandAll = useCallback(() => {
+    setScopeMenuOpen(false);
+    setStopMenuOpen(false);
+    setQuickSettingsOpen(false);
+    const next = !anyExpanded;
+    const nextWorkspaces: Record<string, boolean> = { ...expandedWorkspaces };
+    const nextTabs: Record<string, boolean> = { ...expandedTabs };
+    const nextLingering: Record<string, boolean> = { ...expandedLingering };
 
-          <MetricColumns
-            memory={formatMemory(tab.rssKb)}
-            cpu={formatCpu(tab.cpuPercent)}
-            compact={compact}
-            colors={colors}
-            action={
-              tab.agentId ? (
-                <QuietButton
-                  label="Open"
-                  colors={colors}
-                  onPress={() => void handleOpenAgent(tab.agentId!)}
-                />
-              ) : undefined
-            }
-          />
-        </View>
-
-        {isExpanded ? (
-          <View
-            style={{
-              marginLeft: 20,
-              paddingLeft: 10,
-              borderLeftWidth: 1.5,
-              borderLeftColor: colors.border,
-            }}
-          >
-            {tab.processes.map((proc) =>
-              renderProcessRow(proc, {
-                projectName: ws.projectName,
-                workspaceName: ws.workspaceName,
-                workspaceId: tab.workspaceId,
-                sessionTitle: tab.title,
-                sessionKind: tab.kind,
-                isLingering: false,
-              }),
-            )}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-
-  function renderWorkspaceRow(
-    ws: WorkspaceProcessGroup,
-    isFirstWorkspace: boolean,
-    hasTopDivider: boolean,
-  ) {
-    if (ws.tabs.length === 1) {
-      return renderExpandableTab(ws.tabs[0]!, ws, { asWorkspaceRow: true, hasTopDivider });
+    for (const group of projectGroups) {
+      for (const ws of group.workspaces) {
+        nextWorkspaces[ws.workspaceId] = next;
+        for (const tab of ws.tabs) {
+          nextTabs[tab.id] = next;
+        }
+      }
+    }
+    for (const session of [...sortedLingering, ...sortedUnknown]) {
+      nextLingering[session.id] = next;
     }
 
-    const isExpanded =
-      expandedWorkspaces[ws.workspaceId] ??
-      (isFirstWorkspace || scope.kind === "workspace" || scope.kind === "session");
-    return (
-      <View
-        key={`ws-${ws.workspaceId}`}
-        style={{
-          ...(hasTopDivider
-            ? { borderTopWidth: 1, borderTopColor: colors.border, marginTop: 6, paddingTop: 10 }
-            : {}),
-          gap: 4,
-        }}
-      >
-        <Pressable
-          accessibilityRole="button"
-          onPress={() =>
-            setExpandedWorkspaces((prev) => ({ ...prev, [ws.workspaceId]: !isExpanded }))
-          }
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
-            <Icon
-              name={isExpanded ? "ChevronDown" : "ChevronRight"}
-              size={14}
-              color={colors.foregroundMuted}
-            />
-            <Icon name="Layers" size={14} color={colors.foregroundMuted} />
-            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-              <Text
-                numberOfLines={1}
-                style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}
-              >
-                {ws.workspaceName}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: ws.staleCount > 0 ? colors.statusWarning : colors.foregroundMuted,
-                  fontSize: 11,
-                }}
-              >
-                {pluralize(ws.tabs.length, "tab", "tabs")}
-                {ws.staleCount > 0 ? `, ${ws.staleCount} idle` : ""}
-              </Text>
-            </View>
-          </View>
-
-          <MetricColumns
-            memory={formatMemory(ws.rssKb)}
-            cpu={formatCpu(ws.cpuPercent)}
-            compact={compact}
-            colors={colors}
-          />
-        </Pressable>
-
-        {isExpanded && ws.tabs.length > 0 ? (
-          <View
-            style={{
-              marginLeft: 20,
-              paddingLeft: 10,
-              borderLeftWidth: 1.5,
-              borderLeftColor: colors.border,
-            }}
-          >
-            {ws.tabs.map((tab) => renderExpandableTab(tab, ws))}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-
-  function renderProjectGroup(group: ProjectGroup, groupIndex: number) {
-    const hasProjectTab = Boolean(group.projectName);
-    const canFilterProject =
-      Boolean(group.projectName) &&
-      !(scope.kind === "project" && scope.projectName === group.projectName);
-    return (
-      <View key={`proj-${group.key}`}>
-        {hasProjectTab ? (
-          <View style={{ flexDirection: "row", alignItems: "flex-end" }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Filter to project ${group.projectName}`}
-              disabled={!canFilterProject}
-              onPress={() => {
-                if (group.projectName) {
-                  setScope({ kind: "project", projectName: group.projectName });
-                  setScopeMenuOpen(false);
-                }
-              }}
-            >
-              {({ pressed }) => (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    backgroundColor: colors.surface1,
-                    borderTopWidth: 1,
-                    borderLeftWidth: 1,
-                    borderRightWidth: 1,
-                    borderColor: colors.border,
-                    borderTopLeftRadius: 7,
-                    borderTopRightRadius: 7,
-                    paddingHorizontal: 10,
-                    paddingTop: 4,
-                    paddingBottom: 4,
-                    marginBottom: -1,
-                    zIndex: 1,
-                    opacity: pressed && canFilterProject ? 0.72 : 1,
-                  }}
-                >
-                  <Icon name="FolderGit2" size={12} color={colors.foregroundMuted} />
-                  <Text
-                    numberOfLines={1}
-                    style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}
-                  >
-                    {group.projectName}
-                  </Text>
-                </View>
-              )}
-            </Pressable>
-          </View>
-        ) : null}
-
-        <View
-          style={{
-            borderWidth: 1,
-            borderColor: colors.border,
-            borderTopLeftRadius: hasProjectTab ? 0 : 8,
-            borderTopRightRadius: 8,
-            borderBottomLeftRadius: 8,
-            borderBottomRightRadius: 8,
-            backgroundColor: colors.surface1,
-            paddingHorizontal: 12,
-            paddingVertical: 10,
-          }}
-        >
-          {group.workspaces.map((ws, wsIndex) =>
-            renderWorkspaceRow(ws, groupIndex === 0 && wsIndex === 0, wsIndex > 0),
-          )}
-        </View>
-      </View>
-    );
-  }
+    setExpandedWorkspaces(nextWorkspaces);
+    setExpandedTabs(nextTabs);
+    setExpandedLingering(nextLingering);
+  }, [
+    anyExpanded,
+    expandedWorkspaces,
+    expandedTabs,
+    expandedLingering,
+    projectGroups,
+    sortedLingering,
+    sortedUnknown,
+  ]);
 
   const totalActiveWorkspaces = scoped?.activeWorkspaces.length ?? 0;
+  const lingeringCpuPercent = useMemo(
+    () => sortedLingering.reduce((sum, session) => sum + session.cpuPercent, 0),
+    [sortedLingering],
+  );
+  const displayedMemory = scoped
+    ? formatMemory(lingeringOnly ? scoped.lingeringRssKb : scoped.totalRssKb)
+    : "-";
+  const displayedCpu = scoped
+    ? formatCpu(lingeringOnly ? lingeringCpuPercent : scoped.totalCpuPercent)
+    : "-";
+  const displayedCount = scoped
+    ? String(lingeringOnly ? scoped.lingeringProcessCount : scoped.totalProcessCount)
+    : "-";
   const isScoped = scope.kind !== "all";
   const scopeLabel = scoped?.label ?? {
     icon: "Filter" as const,
@@ -856,27 +539,86 @@ function SessionProcessesBody({
     secondary: null,
   };
 
+  const renderSessionCards = (sessions: typeof sortedLingering, isUnknown: boolean) =>
+    sessions.map((session) => {
+      const defaultExpanded =
+        (scope.kind === "session" && matchesSession(session, scope.sessionId)) ||
+        (scope.kind === "workspace" && session.workspaceId === scope.workspaceId);
+      const expanded = expandedLingering[session.id] ?? defaultExpanded;
+      return (
+        <SessionCard
+          key={`session-${session.id}`}
+          session={session}
+          isUnknown={isUnknown}
+          sortMode={sortMode}
+          isExpanded={expanded}
+          stoppingPids={stoppingPids}
+          investigatingKey={investigatingKey}
+          compact={compact}
+          stopVerb={stopVerb}
+          colors={colors}
+          onToggleExpand={(id) => handleToggleLingering(id, expanded)}
+          onDrillUnit={handleDrillUnit}
+          onSelectDetail={setDetailTarget}
+          onInvestigate={handleInvestigate}
+          onStop={(req) => void handleStop(req)}
+        />
+      );
+    });
+
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
+    <TooltipThemeProvider value={colors}>
+    <View style={{ flex: 1, minHeight: 0, position: "relative", backgroundColor: colors.surface0 }}>
+      {scopeMenuOpen || quickSettingsOpen ? (
+        <Pressable
+          accessible={false}
+          onPress={() => {
+            setScopeMenuOpen(false);
+            setQuickSettingsOpen(false);
+          }}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0, 0, 0, 0.36)",
+            zIndex: 25,
+          }}
+        />
+      ) : null}
+
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 12,
-          paddingHorizontal: 16,
-          paddingVertical: 12,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
           borderBottomWidth: 1,
           borderBottomColor: colors.border,
           backgroundColor: colors.surface1,
+          zIndex: quickSettingsOpen ? 40 : 10,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 14 : 20 }}>
-          <StatBlock label="Memory" value={scoped ? formatMemory(scoped.totalRssKb) : "-"} colors={colors} />
-          <StatBlock label="CPU" value={scoped ? formatCpu(scoped.totalCpuPercent) : "-"} colors={colors} />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 10 : 14 }}>
+          <StatBlock
+            label="RAM"
+            value={displayedMemory}
+            minWidth={compact ? 66 : 76}
+            colors={colors}
+          />
+          <StatBlock
+            label="CPU"
+            value={displayedCpu}
+            minWidth={compact ? 48 : 54}
+            colors={colors}
+          />
           <StatBlock
             label="Processes"
-            value={scoped ? String(scoped.totalProcessCount) : "-"}
+            value={displayedCount}
+            minWidth={compact ? 56 : 62}
             colors={colors}
           />
         </View>
@@ -886,84 +628,187 @@ function SessionProcessesBody({
             <QuietButton
               label={`${stopVerb} idle (${bulkIdleProcesses.length})`}
               colors={colors}
-              onPress={() => setConfirmStopIdleOpen(true)}
+              onPress={() => {
+                setScopeMenuOpen(false);
+                setStopMenuOpen(false);
+                setConfirmStopIdleOpen(true);
+              }}
             />
           ) : null}
 
-          <View
-            style={{
-              flexDirection: "row",
-              borderRadius: 7,
-              borderWidth: 1,
-              borderColor: colors.border,
-              backgroundColor: colors.surface0,
-              padding: 2,
-            }}
-          >
-            {(["memory", "cpu"] as const).map((mode) => {
-              const active = sortMode === mode;
-              const label = mode === "memory" ? "Memory" : "CPU";
-              return (
-                <Pressable
-                  key={mode}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Sort by ${label}`}
-                  onPress={() => setSortMode(mode)}
+          <NativeTooltip title="Cycle sorts">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Sort by ${sortMode === "memory" ? "RAM" : sortMode === "cpu" ? "CPU" : "Time"} (click to toggle)`}
+              onPress={() => {
+                setScopeMenuOpen(false);
+                setStopMenuOpen(false);
+                setQuickSettingsOpen(false);
+                setSortMode((prev) =>
+                  prev === "memory" ? "cpu" : prev === "cpu" ? "time" : "memory",
+                );
+              }}
+            >
+              {({ pressed }) => (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingVertical: 5,
+                    paddingHorizontal: 8,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface2,
+                    opacity: pressed ? 0.72 : 1,
+                  }}
                 >
-                  <View
+                  <Icon name="ArrowUpDown" size={11} color={colors.foregroundMuted} />
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500" }}>
+                    Sort:
+                  </Text>
+                  <Text
+                    numberOfLines={1}
                     style={{
-                      paddingVertical: 4,
-                      paddingHorizontal: 9,
-                      borderRadius: 5,
-                      backgroundColor: active ? colors.surface2 : "transparent",
+                      width: 30,
+                      color: colors.foreground,
+                      fontSize: 11,
+                      fontWeight: "600",
                     }}
                   >
-                    <Text
-                      style={{
-                        color: active ? colors.foreground : colors.foregroundMuted,
-                        fontSize: 11,
-                        fontWeight: active ? "600" : "500",
-                      }}
-                    >
-                      {label}
-                    </Text>
-                  </View>
-                </Pressable>
-              );
-            })}
-          </View>
+                    {sortMode === "memory" ? "RAM" : sortMode === "cpu" ? "CPU" : "Time"}
+                  </Text>
+                </View>
+              )}
+            </Pressable>
+          </NativeTooltip>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Refresh processes"
-            disabled={refreshing}
-            onPress={() => void handleRefresh()}
-          >
-            {({ pressed }) => (
-              <View
-                style={{
-                  padding: 6,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface2,
-                  opacity: refreshing ? 0.45 : pressed ? 0.72 : 1,
+          {!resolvedDrilledUnit && !detailTarget ? (
+            <NativeTooltip title={anyExpanded ? "Collapse all" : "Expand all"}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={anyExpanded ? "Collapse all" : "Expand all"}
+                onPress={handleToggleExpandAll}
+              >
+                {({ pressed }) => (
+                  <View
+                    style={{
+                      padding: 6,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface2,
+                      opacity: pressed ? 0.72 : 1,
+                    }}
+                  >
+                    <Icon
+                      name={anyExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
+                      size={13}
+                      color={colors.foregroundMuted}
+                    />
+                  </View>
+                )}
+              </Pressable>
+            </NativeTooltip>
+          ) : null}
+
+          <NativeTooltip title="Refresh">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Refresh processes"
+              disabled={refreshing}
+              onPress={() => void handleRefresh()}
+            >
+              {({ pressed }) => (
+                <View
+                  style={{
+                    padding: 6,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surface2,
+                    opacity: refreshing ? 0.45 : pressed ? 0.72 : 1,
+                  }}
+                >
+                  <Icon name="RefreshCw" size={13} color={colors.foreground} />
+                </View>
+              )}
+            </Pressable>
+          </NativeTooltip>
+
+          <View style={{ position: "relative" }}>
+            <NativeTooltip title="Settings">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Badge threshold settings"
+                onPress={() => {
+                  setScopeMenuOpen(false);
+                  setStopMenuOpen(false);
+                  setQuickSettingsOpen((prev) => !prev);
                 }}
               >
-                <Icon name="RefreshCw" size={13} color={colors.foreground} />
+                {({ pressed }) => (
+                  <View
+                    style={{
+                      padding: 6,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: quickSettingsOpen ? colors.surface0 : colors.surface2,
+                      opacity: pressed ? 0.72 : 1,
+                    }}
+                  >
+                    <Icon name="Settings" size={13} color={colors.foreground} />
+                  </View>
+                )}
+              </Pressable>
+            </NativeTooltip>
+
+            {quickSettingsOpen ? (
+              <View
+                style={{
+                  position: "absolute",
+                  top: 32,
+                  right: 0,
+                  width: compact ? 280 : 320,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface1,
+                  shadowColor: "#000000",
+                  shadowOpacity: 0.4,
+                  shadowRadius: 12,
+                  shadowOffset: { width: 0, height: 6 },
+                  elevation: 12,
+                  overflow: "hidden",
+                  zIndex: 45,
+                }}
+              >
+                <BadgeThresholdSelects
+                  values={settingsValues}
+                  disabled={settings.status !== "ready" || settings.saving}
+                  showHints={false}
+                  dividerColor={colors.border}
+                  onChange={(patch) => {
+                    if (settings.status !== "ready") return;
+                    void settings.save({ ...settings.values, ...patch }, settings.revision);
+                  }}
+                />
               </View>
-            )}
-          </Pressable>
+            ) : null}
+          </View>
         </View>
       </View>
 
-      {data && data.capabilities.supported ? (
+      {data && data.capabilities.supported && !resolvedDrilledUnit && !detailTarget ? (
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 6,
-            paddingHorizontal: 16,
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 14,
             paddingVertical: 6,
             borderBottomWidth: 1,
             borderBottomColor: colors.border,
@@ -971,53 +816,70 @@ function SessionProcessesBody({
             zIndex: scopeMenuOpen ? 35 : 5,
           }}
         >
-          <View style={{ position: "relative", flexShrink: 1, maxWidth: 260 }}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Filter scope: ${scopeLabel.primary}`}
-              onPress={() => setScopeMenuOpen((prev) => !prev)}
-            >
-              {({ pressed }) => (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    alignSelf: "flex-start",
-                    maxWidth: "100%",
-                    gap: 5,
-                    paddingVertical: 3,
-                    paddingHorizontal: 8,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    backgroundColor: isScoped ? colors.surface2 : colors.surface1,
-                    opacity: pressed ? 0.75 : 1,
-                  }}
-                >
-                  <Icon
-                    name={scopeLabel.icon}
-                    size={11}
-                    color={isScoped ? colors.foreground : colors.foregroundMuted}
-                  />
-                  <Text
-                    numberOfLines={1}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+          <View style={{ position: "relative", flexShrink: 1, maxWidth: compact ? 200 : 260 }}>
+            <NativeTooltip title={scopeMenuOpen ? undefined : "Filter"}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Filter scope: ${scopeLabel.primary}`}
+                onPress={() => {
+                  setStopMenuOpen(false);
+                  setQuickSettingsOpen(false);
+                  setScopeMenuOpen((prev) => {
+                    if (!prev && Platform.OS === "web") {
+                      const doc = (globalThis as { document?: { activeElement?: unknown } }).document;
+                      previousScopeFocusRef.current =
+                        (doc?.activeElement as { focus?: () => void; isConnected?: boolean } | null) ??
+                        null;
+                    }
+                    return !prev;
+                  });
+                }}
+              >
+                {({ pressed }) => (
+                  <View
                     style={{
-                      color: isScoped ? colors.foreground : colors.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: isScoped ? "600" : "500",
-                      flexShrink: 1,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      alignSelf: "flex-start",
+                      maxWidth: "100%",
+                      gap: 5,
+                      paddingVertical: 3,
+                      paddingHorizontal: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: isScoped ? colors.surface2 : colors.surface1,
+                      opacity: pressed ? 0.75 : 1,
                     }}
                   >
-                    {scopeLabel.primary}
-                  </Text>
-                  <Icon
-                    name={scopeMenuOpen ? "ChevronUp" : "ChevronDown"}
-                    size={11}
-                    color={colors.foregroundMuted}
-                  />
-                </View>
-              )}
-            </Pressable>
+                    {scopeLabel.icon !== "Filter" ? (
+                      <Icon
+                        name={scopeLabel.icon}
+                        size={11}
+                        color={isScoped ? colors.foreground : colors.foregroundMuted}
+                      />
+                    ) : null}
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: isScoped ? colors.foreground : colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: isScoped ? "600" : "500",
+                        flexShrink: 1,
+                      }}
+                    >
+                      {scopeLabel.primary}
+                    </Text>
+                    <Icon
+                      name={scopeMenuOpen ? "ChevronUp" : "ChevronDown"}
+                      size={11}
+                      color={colors.foregroundMuted}
+                    />
+                  </View>
+                )}
+              </Pressable>
+            </NativeTooltip>
 
             {scopeMenuOpen ? (
               <View
@@ -1025,57 +887,121 @@ function SessionProcessesBody({
                   position: "absolute",
                   top: 28,
                   left: 0,
-                  width: 340,
-                  maxWidth: 380,
+                  width: compact ? 260 : 340,
+                  maxWidth: compact ? 280 : 380,
                   maxHeight: 320,
                   borderRadius: 8,
                   borderWidth: 1,
                   borderColor: colors.border,
-                  backgroundColor: colors.surface1,
+                  backgroundColor: colors.surface2,
+                  shadowColor: "#000000",
+                  shadowOpacity: 0.5,
+                  shadowRadius: 20,
+                  shadowOffset: { width: 0, height: 10 },
+                  elevation: 16,
                   overflow: "hidden",
                   zIndex: 40,
                 }}
               >
-                <ScrollView style={{ maxHeight: 320 }}>
-                  {scopeOptions.map((option, idx) => {
-                    const active = isSameScope(option.scope, scope);
-                    return (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderBottomWidth: 1,
+                    borderBottomColor: colors.border,
+                    backgroundColor: colors.surface1,
+                  }}
+                >
+                  <Icon name="Search" size={12} color={colors.foregroundMuted} />
+                  <TextInput
+                    ref={scopeSearchInputRef}
+                    autoFocus
+                    value={scopeQuery}
+                    onChangeText={setScopeQuery}
+                    placeholder="Filter..."
+                    placeholderTextColor={colors.foregroundMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    returnKeyType="done"
+                    onSubmitEditing={() => {
+                      const first = filteredScopeOptions[0];
+                      if (first) {
+                        setScope(first.scope);
+                        setScopeMenuOpen(false);
+                      }
+                    }}
+                    onKeyPress={(e) => {
+                      if (e.nativeEvent.key === "Escape") {
+                        setScopeMenuOpen(false);
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      paddingVertical: 2,
+                      color: colors.foreground,
+                      fontSize: 12,
+                    }}
+                  />
+                  {scopeQuery.length > 0 ? (
+                    <NativeTooltip title="Clear search">
                       <Pressable
-                        key={option.key}
                         accessibilityRole="button"
+                        accessibilityLabel="Clear scope search"
                         onPress={() => {
-                          setScope(option.scope);
-                          setScopeMenuOpen(false);
+                          setScopeQuery("");
+                          scopeSearchInputRef.current?.focus?.();
                         }}
                       >
                         {({ pressed }) => (
+                          <View style={{ padding: 2, opacity: pressed ? 0.6 : 0.85 }}>
+                            <Icon name="X" size={12} color={colors.foregroundMuted} />
+                          </View>
+                        )}
+                      </Pressable>
+                    </NativeTooltip>
+                  ) : null}
+                </View>
+
+                <ScrollView style={{ maxHeight: 280 }} keyboardShouldPersistTaps="handled">
+                  {filteredScopeOptions.length === 0 ? (
+                    <View style={{ paddingHorizontal: 12, paddingVertical: 12 }}>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                        No matching scopes.
+                      </Text>
+                    </View>
+                  ) : (
+                    filteredScopeOptions.map((option, idx) => {
+                      const active = isSameScope(option.scope, scope);
+                      const isSearching = scopeQuery.trim().length > 0;
+                      return (
+                        <HoverMenuRow
+                          key={option.key}
+                          active={active}
+                          hoverColor={colors.surface1}
+                          borderTop={idx > 0 && (isSearching || option.indent === 0)}
+                          borderColor={colors.border}
+                          paddingLeft={isSearching ? 10 : 10 + option.indent * 14}
+                          paddingRight={11}
+                          paddingVertical={7}
+                          onPress={() => {
+                            setScope(option.scope);
+                            setScopeMenuOpen(false);
+                          }}
+                        >
                           <View
                             style={{
                               flexDirection: "row",
                               alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 10,
-                              paddingVertical: 7,
-                              paddingRight: 11,
-                              paddingLeft: 10 + option.indent * 14,
-                              borderTopWidth: idx > 0 && option.indent === 0 ? 1 : 0,
-                              borderTopColor: colors.border,
-                              backgroundColor: active
-                                ? colors.surface2
-                                : pressed
-                                  ? colors.surface2
-                                  : "transparent",
+                              gap: 6,
+                              flex: 1,
+                              minWidth: 0,
                             }}
                           >
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                gap: 6,
-                                flex: 1,
-                                minWidth: 0,
-                              }}
-                            >
+                            {option.scope.kind !== "all" ? (
                               <Icon
                                 name={option.icon}
                                 size={12}
@@ -1087,67 +1013,138 @@ function SessionProcessesBody({
                                       : colors.foregroundMuted
                                 }
                               />
-                              <Text
-                                numberOfLines={1}
-                                style={{
-                                  color: option.isLingering
-                                    ? colors.statusWarning
-                                    : colors.foreground,
-                                  fontSize: 12,
-                                  fontWeight: active ? "600" : option.indent === 0 ? "500" : "400",
-                                  flexShrink: 1,
-                                }}
-                              >
-                                {option.label}
-                              </Text>
-                            </View>
+                            ) : null}
                             <Text
+                              numberOfLines={1}
                               style={{
-                                color: colors.foregroundMuted,
-                                fontSize: 11,
-                                fontVariant: ["tabular-nums"],
+                                color: option.isLingering
+                                  ? colors.statusWarning
+                                  : colors.foreground,
+                                fontSize: 12,
+                                fontWeight: active ? "600" : option.indent === 0 ? "500" : "400",
+                                flexShrink: 1,
                               }}
                             >
-                              {formatMemory(option.rssKb)}
+                              {option.label}
                             </Text>
                           </View>
-                        )}
-                      </Pressable>
-                    );
-                  })}
+                          <Text
+                            style={{
+                              color: colors.foregroundMuted,
+                              fontSize: 11,
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {formatMemory(option.rssKb)}
+                          </Text>
+                        </HoverMenuRow>
+                      );
+                    })
+                  )}
                 </ScrollView>
               </View>
             ) : null}
           </View>
 
           {isScoped ? (
+            <NativeTooltip title="Clear scope filter">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear scope filter"
+                onPress={() => {
+                  setScope({ kind: "all" });
+                  setScopeMenuOpen(false);
+                  setStopMenuOpen(false);
+                }}
+              >
+                {({ pressed }) => (
+                  <View
+                    style={{
+                      padding: 4,
+                      borderRadius: 5,
+                      opacity: pressed ? 0.6 : 0.85,
+                    }}
+                  >
+                    <Icon name="X" size={12} color={colors.foregroundMuted} />
+                  </View>
+                )}
+              </Pressable>
+            </NativeTooltip>
+          ) : null}
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Clear scope filter"
+              accessibilityState={{ selected: lingeringOnly }}
+              accessibilityLabel={
+                lingeringOnly ? "Show all processes" : "Show only lingering processes"
+              }
               onPress={() => {
-                setScope({ kind: "all" });
                 setScopeMenuOpen(false);
+                setStopMenuOpen(false);
+                setLingeringOnly((prev) => !prev);
               }}
             >
-              {({ pressed }) => (
-                <View
-                  style={{
-                    padding: 4,
-                    borderRadius: 5,
-                    opacity: pressed ? 0.6 : 0.85,
-                  }}
-                >
-                  <Icon name="X" size={12} color={colors.foregroundMuted} />
-                </View>
-              )}
+              {({ pressed }) => {
+                const lingeringCount = scoped?.lingeringProcessCount ?? 0;
+                return (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingVertical: 3,
+                      paddingHorizontal: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: lingeringOnly ? colors.statusWarning : colors.border,
+                      backgroundColor: lingeringOnly ? colors.surface2 : colors.surface1,
+                      opacity: pressed ? 0.75 : 1,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Icon
+                      name="Clock"
+                      size={11}
+                      color={
+                        lingeringOnly || lingeringCount > 0
+                          ? colors.statusWarning
+                          : colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: lingeringOnly ? colors.statusWarning : colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: lingeringOnly ? "600" : "500",
+                      }}
+                    >
+                      {lingeringCount > 0 ? `Lingering only (${lingeringCount})` : "Lingering only"}
+                    </Text>
+                  </View>
+                );
+              }}
             </Pressable>
-          ) : null}
+            <NativeTooltip title="Lingering processes are still running after their session was closed or archived.">
+              <View
+                accessibilityLabel="Lingering processes are still running after their session was closed or archived."
+                style={{ padding: 2 }}
+              >
+                <Icon name="Info" size={12} color={colors.foregroundMuted} />
+              </View>
+            </NativeTooltip>
+          </View>
         </View>
       ) : null}
 
       <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingVertical: 14, gap: 16 }}
+        style={{
+          flex: 1,
+          ...(Platform.OS === "web" ? ({ scrollbarGutter: "stable" } as Record<string, unknown>) : {}),
+        }}
+        contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 10, gap: 14 }}
       >
         {isLoading && !data ? (
           <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
@@ -1161,16 +1158,81 @@ function SessionProcessesBody({
           <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
             {data.capabilities.unsupportedReason ?? "Process monitoring is not supported on this host."}
           </Text>
-        ) : !scoped || scoped.totalProcessCount === 0 ? (
+        ) : !scoped || (lingeringOnly ? sortedLingering.length === 0 : scoped.totalProcessCount === 0) ? (
           <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>
-            {isScoped
-              ? "No processes are running in this scope."
-              : "No session processes are running."}
+            {lingeringOnly
+              ? isScoped
+                ? "No lingering processes in this scope."
+                : "No lingering processes are running."
+              : isScoped
+                ? "No processes are running in this scope."
+                : "No session processes are running."}
           </Text>
+        ) : detailTarget ? (
+          <ProcessDetailsView
+            target={detailTarget}
+            capabilities={data?.capabilities ?? null}
+            stopping={stoppingPids.has(detailTarget.proc.pid)}
+            investigating={investigatingKey !== null}
+            backLabel={resolvedDrilledUnit ? "Group" : "Back"}
+            colors={colors}
+            onBack={() => setDetailTarget(null)}
+            onInvestigate={handleInvestigate}
+            onWhitelist={(target) => {
+              setDetailTarget(null);
+              setSavedWhitelistPattern(null);
+              setWhitelistTarget(target);
+            }}
+            onEditWhitelist={openWhitelistSettings}
+            onStop={(target) => {
+              setDetailTarget(null);
+              void handleStop({
+                scope: "pids",
+                targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
+                label: target.proc.command,
+              });
+            }}
+          />
+        ) : resolvedDrilledUnit ? (
+          <ProcessUnitDetailView
+            unit={resolvedDrilledUnit.unit}
+            context={resolvedDrilledUnit.context}
+            agentId={resolvedDrilledUnit.agentId}
+            sortMode={sortMode}
+            stoppingPids={stoppingPids}
+            investigatingKey={investigatingKey}
+            compact={compact}
+            stopVerb={stopVerb}
+            colors={colors}
+            onBack={() => setDrilledUnit(null)}
+            onOpenAgent={(agentId) => void handleOpenAgent(agentId)}
+            onSelectDetail={setDetailTarget}
+            onInvestigate={handleInvestigate}
+            onStop={(req) => void handleStop(req)}
+          />
         ) : (
-          <View style={{ gap: 18 }}>
+          <View style={{ gap: 18, position: "relative" }}>
+            {stopMenuOpen ? (
+              <Pressable
+                accessible={false}
+                onPress={() => setStopMenuOpen(false)}
+                style={{
+                  position: "absolute",
+                  top: -20,
+                  left: -20,
+                  right: -20,
+                  bottom: -20,
+                  backgroundColor: "rgba(0, 0, 0, 0.36)",
+                  zIndex: 15,
+                }}
+              />
+            ) : null}
+
             {sortedLingering.length > 0 ? (
-              <View style={{ gap: 8, zIndex: 10 }}>
+              <View
+                testID="hogwatcher-residual-section"
+                style={{ gap: 8, ...(stopMenuOpen ? { zIndex: 30 } : {}) }}
+              >
                 <View
                   style={{
                     flexDirection: "row",
@@ -1192,43 +1254,11 @@ function SessionProcessesBody({
                       >
                         Residual Processes
                       </Text>
-                      <View style={{ position: "relative" }}>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Processes that outlive their agents"
-                          onHoverIn={() => setResidualInfoOpen(true)}
-                          onHoverOut={() => setResidualInfoOpen(false)}
-                          onPress={() => setResidualInfoOpen((prev) => !prev)}
-                          style={{ padding: 2 }}
-                        >
-                          <Icon name="Info" size={12} color={colors.foregroundMuted} />
-                        </Pressable>
-                        {residualInfoOpen ? (
-                          <View
-                            pointerEvents="none"
-                            style={{
-                              position: "absolute",
-                              top: 20,
-                              left: 0,
-                              minWidth: 215,
-                              paddingHorizontal: 9,
-                              paddingVertical: 6,
-                              borderRadius: 6,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              backgroundColor: colors.surface1,
-                              zIndex: 40,
-                            }}
-                          >
-                            <Text
-                              numberOfLines={1}
-                              style={{ color: colors.foregroundMuted, fontSize: 11 }}
-                            >
-                              Processes that outlive their agents
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
+                      <InfoTooltip
+                        tooltip="Processes that outlive their agents"
+                        minWidth={215}
+                        colors={colors}
+                      />
                     </View>
                     <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
                       {pluralize(scoped.lingeringProcessCount, "process", "processes")},{" "}
@@ -1240,7 +1270,10 @@ function SessionProcessesBody({
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel="Stop all options"
-                      onPress={() => setStopMenuOpen((prev) => !prev)}
+                      onPress={() => {
+                        setScopeMenuOpen(false);
+                        setStopMenuOpen((prev) => !prev);
+                      }}
                     >
                       {({ pressed }) => (
                         <View
@@ -1286,14 +1319,20 @@ function SessionProcessesBody({
                           borderRadius: 8,
                           borderWidth: 1,
                           borderColor: colors.border,
-                          backgroundColor: colors.surface1,
+                          backgroundColor: colors.surface2,
+                          shadowColor: "#000000",
+                          shadowOpacity: 0.5,
+                          shadowRadius: 20,
+                          shadowOffset: { width: 0, height: 10 },
+                          elevation: 16,
                           overflow: "hidden",
-                          zIndex: 30,
+                          zIndex: 35,
                         }}
                       >
-                        <Pressable
-                          accessibilityRole="button"
+                        <HoverMenuRow
                           disabled={bulkResidualCount === 0}
+                          hoverColor={colors.surface1}
+                          paddingVertical={8}
                           onPress={() => {
                             setStopMenuOpen(false);
                             if (isScoped) {
@@ -1307,102 +1346,74 @@ function SessionProcessesBody({
                             }
                           }}
                         >
-                          {({ pressed }) => (
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 10,
-                                paddingHorizontal: 11,
-                                paddingVertical: 8,
-                                backgroundColor: pressed ? colors.surface2 : "transparent",
-                                opacity: bulkResidualCount === 0 ? 0.4 : 1,
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  color: colors.statusDanger,
-                                  fontSize: 12,
-                                  fontWeight: "600",
-                                }}
-                              >
-                                Residual
-                              </Text>
-                              <Text
-                                style={{
-                                  color: colors.foregroundMuted,
-                                  fontSize: 11,
-                                  fontVariant: ["tabular-nums"],
-                                }}
-                              >
-                                {bulkResidualCount}
-                              </Text>
-                            </View>
-                          )}
-                        </Pressable>
+                          <Text
+                            style={{
+                              color: colors.statusDanger,
+                              fontSize: 12,
+                              fontWeight: "600",
+                            }}
+                          >
+                            Residual
+                          </Text>
+                          <Text
+                            style={{
+                              color: colors.foregroundMuted,
+                              fontSize: 11,
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {bulkResidualCount}
+                          </Text>
+                        </HoverMenuRow>
 
-                        <Pressable
-                          accessibilityRole="button"
+                        <HoverMenuRow
                           disabled={bulkIdleProcesses.length === 0}
+                          hoverColor={colors.surface1}
+                          borderTop
+                          borderColor={colors.border}
+                          paddingVertical={8}
                           onPress={() => {
                             setStopMenuOpen(false);
                             setConfirmStopIdleOpen(true);
                           }}
                         >
-                          {({ pressed }) => (
-                            <View
-                              style={{
-                                flexDirection: "row",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 10,
-                                paddingHorizontal: 11,
-                                paddingVertical: 8,
-                                borderTopWidth: 1,
-                                borderTopColor: colors.border,
-                                backgroundColor: pressed ? colors.surface2 : "transparent",
-                                opacity: bulkIdleProcesses.length === 0 ? 0.4 : 1,
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  color: colors.statusWarning,
-                                  fontSize: 12,
-                                  fontWeight: "600",
-                                }}
-                              >
-                                Idle
-                              </Text>
-                              <Text
-                                style={{
-                                  color: colors.foregroundMuted,
-                                  fontSize: 11,
-                                  fontVariant: ["tabular-nums"],
-                                }}
-                              >
-                                {bulkIdleProcesses.length}
-                              </Text>
-                            </View>
-                          )}
-                        </Pressable>
+                          <Text
+                            style={{
+                              color: colors.statusWarning,
+                              fontSize: 12,
+                              fontWeight: "600",
+                            }}
+                          >
+                            Idle
+                          </Text>
+                          <Text
+                            style={{
+                              color: colors.foregroundMuted,
+                              fontSize: 11,
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {bulkIdleProcesses.length}
+                          </Text>
+                        </HoverMenuRow>
                       </View>
                     ) : null}
                   </View>
                 </View>
-                {sortedLingering.map((s) => renderSessionCard(s, false))}
+
+                {renderSessionCards(sortedLingering, false)}
               </View>
             ) : null}
 
-            {projectGroups.length > 0 ? (
-              <View style={{ gap: 10 }}>
+            {!lingeringOnly && projectGroups.length > 0 ? (
+              <View style={{ gap: 8 }}>
                 <View
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 10,
-                    paddingHorizontal: 13,
+                    paddingHorizontal: 11,
                   }}
                 >
                   <Text
@@ -1414,13 +1425,45 @@ function SessionProcessesBody({
                   >
                     Active workspaces ({totalActiveWorkspaces})
                   </Text>
-                  <MetricColumns memory="Memory" cpu="CPU" header compact={compact} colors={colors} />
+                  <MetricColumns
+                    time="Time"
+                    memory="RAM"
+                    cpu="CPU"
+                    sortMode={sortMode}
+                    header
+                    compact={compact}
+                    colors={colors}
+                  />
                 </View>
-                {projectGroups.map(renderProjectGroup)}
+                {projectGroups.map((group, groupIndex) => (
+                  <ProjectGroupCard
+                    key={`proj-${group.key}`}
+                    group={group}
+                    groupIndex={groupIndex}
+                    showProjectHeader={projectGroups.length > 1}
+                    scope={scope}
+                    expandedWorkspaces={expandedWorkspaces}
+                    expandedTabs={expandedTabs}
+                    sortMode={sortMode}
+                    stoppingPids={stoppingPids}
+                    investigatingKey={investigatingKey}
+                    compact={compact}
+                    stopVerb={stopVerb}
+                    colors={colors}
+                    onSelectProjectScope={handleSelectProjectScope}
+                    onToggleWorkspace={handleToggleWorkspace}
+                    onToggleTab={handleToggleTab}
+                    onDrillUnit={handleDrillUnit}
+                    onOpenAgent={(agentId) => void handleOpenAgent(agentId)}
+                    onSelectDetail={setDetailTarget}
+                    onInvestigate={handleInvestigate}
+                    onStop={(req) => void handleStop(req)}
+                  />
+                ))}
               </View>
             ) : null}
 
-            {sortedUnknown.length > 0 ? (
+            {!lingeringOnly && sortedUnknown.length > 0 ? (
               <View style={{ gap: 8 }}>
                 <View style={{ paddingHorizontal: 12 }}>
                   <Text
@@ -1429,49 +1472,24 @@ function SessionProcessesBody({
                     Unrecognized sessions ({sortedUnknown.length})
                   </Text>
                 </View>
-                {sortedUnknown.map((s) => renderSessionCard(s, true))}
+                {renderSessionCards(sortedUnknown, true)}
               </View>
             ) : null}
           </View>
         )}
       </ScrollView>
 
-      <ProcessDetailsModal
-        target={detailTarget}
-        capabilities={data?.capabilities ?? null}
-        stopping={detailTarget ? stoppingPids.has(detailTarget.proc.pid) : false}
-        investigating={investigatingKey !== null}
+      <WhitelistProcessModal
+        target={whitelistTarget}
+        saving={savingWhitelist}
+        savedPattern={savedWhitelistPattern}
         colors={colors}
-        onClose={() => setDetailTarget(null)}
-        onInvestigate={openInvestigateConfirm}
-        onStop={(target) => {
-          setDetailTarget(null);
-          void handleStop({
-            scope: "pids",
-            targets: [{ pid: target.proc.pid, startedAtMs: target.proc.startedAtMs }],
-            label: target.proc.command,
-          });
-        }}
-      />
-
-      <InvestigateConfirmModal
-        target={confirmTarget}
-        selectedProvider={selectedProvider}
-        modelPickerOpen={modelPickerOpen}
-        loadingOptions={loadingOptions}
-        investigating={investigatingKey !== null}
-        investigatorOptions={investigatorOptions}
-        colors={colors}
-        onSelectProvider={(val) => {
-          setSelectedProvider(val);
-          setModelPickerOpen(false);
-        }}
-        onTogglePicker={() => setModelPickerOpen((prev) => !prev)}
         onClose={() => {
-          setConfirmTarget(null);
-          setModelPickerOpen(false);
+          setWhitelistTarget(null);
+          setSavedWhitelistPattern(null);
         }}
-        onConfirm={() => void handleConfirmInvestigate()}
+        onConfirm={(pattern) => void handleAddWhitelistRule(pattern)}
+        onOpenSettings={openWhitelistSettings}
       />
 
       <StopIdleConfirmModal
@@ -1495,7 +1513,118 @@ function SessionProcessesBody({
         }}
       />
     </View>
+    </TooltipThemeProvider>
   );
+}
+
+function WorkspaceHeaderButtonsSync({ client }: { client: PluginClientContext }) {
+  const workspaces = useWorkspaces();
+  const { data: snapshot } = useProcessSnapshot(false);
+  const regsRef = useRef<
+    Map<string, { reg: PluginButtonRegistration<string>; label: string | undefined }>
+  >(new Map());
+  const statsByWsRef = useRef<
+    Map<string, { rssKb: number; cpuPercent: number; processCount: number; lingeringCount: number }>
+  >(new Map());
+
+  useEffect(() => {
+    if (typeof client.addHeaderButton !== "function") return;
+
+    const regs = regsRef.current;
+    const activeIds = new Set<string>();
+    const byWs = new Map<
+      string,
+      { rssKb: number; cpuPercent: number; processCount: number; lingeringCount: number }
+    >();
+
+    if (snapshot?.capabilities.supported) {
+      for (const ws of snapshot.activeWorkspaces) {
+        byWs.set(ws.workspaceId, {
+          rssKb: ws.rssKb,
+          cpuPercent: ws.cpuPercent,
+          processCount: ws.processCount,
+          lingeringCount: 0,
+        });
+      }
+      for (const session of snapshot.lingeringSessions) {
+        if (!session.workspaceId) continue;
+        const curr = byWs.get(session.workspaceId) ?? {
+          rssKb: 0,
+          cpuPercent: 0,
+          processCount: 0,
+          lingeringCount: 0,
+        };
+        curr.rssKb += session.rssKb;
+        curr.cpuPercent += session.cpuPercent;
+        curr.processCount += session.processes.length;
+        curr.lingeringCount += session.processes.length;
+        byWs.set(session.workspaceId, curr);
+      }
+    }
+    statsByWsRef.current = byWs;
+
+    for (const wsRef of workspaces) {
+      const wsId = wsRef.id;
+      activeIds.add(wsId);
+      const stats = byWs.get(wsId);
+      let label: string | undefined;
+      if (stats && stats.processCount > 0) {
+        const usage = `${formatMemory(stats.rssKb)} / ${formatCpu(stats.cpuPercent)}`;
+        label = stats.lingeringCount > 0 ? `${usage} · ${stats.lingeringCount} residual` : usage;
+      }
+
+      const existing = regs.get(wsId);
+      if (existing) {
+        if (existing.label !== label) {
+          existing.reg.update({ label });
+          existing.label = label;
+        }
+      } else {
+        const reg = client.addHeaderButton({
+          id: "process-monitor-header",
+          workspaceId: wsId,
+          button: {
+            title: "Hogwatcher Processes",
+            icon: "Activity",
+            label,
+            behavior: {
+              kind: "action",
+              onPress: () => {
+                const currentStats = statsByWsRef.current.get(wsId);
+                requestProcessMonitorModal({
+                  scope: { kind: "workspace", workspaceId: wsId },
+                  expandWorkspaceId: wsId,
+                  ...(currentStats && currentStats.lingeringCount > 0
+                    ? { expandLingeringWorkspaceId: wsId }
+                    : {}),
+                });
+              },
+            },
+          },
+        });
+        regs.set(wsId, { reg, label });
+      }
+    }
+
+    for (const [wsId, entry] of regs) {
+      if (!activeIds.has(wsId)) {
+        entry.reg.remove();
+        regs.delete(wsId);
+      }
+    }
+  }, [client, workspaces, snapshot]);
+
+  useEffect(() => {
+    const regs = regsRef.current;
+    return () => {
+      for (const entry of regs.values()) {
+        entry.reg.remove();
+      }
+      regs.clear();
+    };
+  }, []);
+
+  return null;
 }
 
 export function createProcessMonitorFooterItem(client: PluginClientContext) {
@@ -1519,7 +1648,8 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
     const { colors } = theme;
 
     return (
-      <>
+      <TooltipThemeProvider value={colors}>
+        <WorkspaceHeaderButtonsSync client={client} />
         <SidebarRow
           icon="Activity"
           label="Processes"
@@ -1528,28 +1658,56 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
             setOpen(true);
           }}
           trailing={
-            trailingText ? (
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: hasLingering ? colors.statusWarning : colors.foregroundMuted,
-                  fontSize: 11,
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {trailingText}
-              </Text>
-            ) : undefined
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {trailingText ? (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: hasLingering ? colors.statusWarning : colors.foregroundMuted,
+                    fontSize: 11,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {trailingText}
+                </Text>
+              ) : null}
+              <NativeTooltip title="Settings">
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Settings"
+                  onPress={(e) => {
+                    e?.stopPropagation?.();
+                    client.openSettings("hogwatcher");
+                  }}
+                >
+                  {({ pressed }) => (
+                    <View style={{ padding: 2, opacity: pressed ? 0.55 : 0.8 }}>
+                      <Icon name="Settings" size={12} color={colors.foregroundMuted} />
+                    </View>
+                  )}
+                </Pressable>
+              </NativeTooltip>
+            </View>
           }
         />
 
         <Modal
-          title="Session Processes"
+          title="Hogwatcher Processes"
           icon={<Icon name="Activity" size={18} color={colors.foreground} />}
           open={open}
           onOpenChange={setOpen}
         >
-          <Modal.Content scrollable={false} style={{ flex: 1, minHeight: 0 }}>
+          <Modal.Content
+            scrollable={false}
+            style={{ flex: 1, minHeight: 0, padding: 0 }}
+            contentContainerStyle={{
+              flex: 1,
+              minHeight: 0,
+              padding: 0,
+              paddingHorizontal: 0,
+              paddingVertical: 0,
+            }}
+          >
             {open ? (
               <SessionProcessesBody
                 client={client}
@@ -1561,7 +1719,7 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
             ) : null}
           </Modal.Content>
         </Modal>
-      </>
+      </TooltipThemeProvider>
     );
   };
 }
@@ -1569,11 +1727,13 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
 export function createProcessMonitorScreen(client: PluginClientContext) {
   return function ProcessMonitorScreen({ theme, layout }: PluginSurfaceProps) {
     return (
-      <SessionProcessesBody
-        client={client}
-        colors={theme.colors}
-        compact={layout.compact}
-      />
+      <TooltipThemeProvider value={theme.colors}>
+        <SessionProcessesBody
+          client={client}
+          colors={theme.colors}
+          compact={layout.compact}
+        />
+      </TooltipThemeProvider>
     );
   };
 }
@@ -1582,79 +1742,73 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
   workspaceId,
 }: PluginWorkspaceRowBadgeItemProps) {
   const settings = useSettings(hogwatcherSettings);
-  const showUsage =
-    settings.status === "ready" ? settings.values.showWorkspaceMemoryBadge : true;
-  const minMemoryMb =
-    settings.status === "ready" ? settings.values.workspaceBadgeMinMemoryMb : 50;
-  const minCpuPercent =
-    settings.status === "ready" ? settings.values.workspaceBadgeMinCpuPercent : 10;
+  const settingsValues =
+    settings.status === "ready" ? settings.values : DEFAULT_HOGWATCHER_SETTINGS;
   const badge = useWorkspaceBadgeSummary(workspaceId, {
-    showUsage,
-    minMemoryMb,
-    minCpuPercent,
+    showUsage: settingsValues.showWorkspaceMemoryBadge,
+    minMemoryMb: settingsValues.workspaceBadgeMinMemoryMb,
+    minCpuPercent: settingsValues.workspaceBadgeMinCpuPercent,
   });
 
   if (badge.kind === "none") return null;
 
+  let badgeConfig: {
+    icon: string;
+    label: string;
+    tone: "warning" | "muted";
+    accessibilityLabel: string;
+    modalOptions: OpenModalOptions;
+  };
+
   if (badge.kind === "lingering") {
-    return (
+    badgeConfig = {
+      icon: "AlertTriangle",
+      label: `${badge.count} lingering`,
+      tone: "warning",
+      accessibilityLabel: `Inspect ${pluralize(badge.count, "lingering process", "lingering processes")}`,
+      modalOptions: {
+        scope: { kind: "workspace", workspaceId },
+        expandLingeringWorkspaceId: workspaceId,
+      },
+    };
+  } else {
+    const usageLabel = [badge.memoryLabel, badge.cpuLabel].filter(Boolean).join(" / ");
+    if (!usageLabel) return null;
+    const summaryParts: string[] = [];
+    if (badge.memoryLabel) summaryParts.push(`${badge.memoryLabel} RAM`);
+    if (badge.cpuLabel) summaryParts.push(`${badge.cpuLabel} CPU`);
+    badgeConfig = {
+      icon: "Activity",
+      label: usageLabel,
+      tone: "muted",
+      accessibilityLabel: `Inspect ${summaryParts.join(", ")} in workspace`,
+      modalOptions: {
+        scope: { kind: "workspace", workspaceId },
+        expandWorkspaceId: workspaceId,
+      },
+    };
+  }
+
+  return (
+    <NativeTooltip title={badgeConfig.accessibilityLabel}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Inspect ${pluralize(badge.count, "lingering process", "lingering processes")}`}
+        accessibilityLabel={badgeConfig.accessibilityLabel}
         onPress={(e) => {
           e?.stopPropagation?.();
-          requestProcessMonitorModal({
-            scope: { kind: "workspace", workspaceId },
-            expandLingeringWorkspaceId: workspaceId,
-          });
+          requestProcessMonitorModal(badgeConfig.modalOptions);
         }}
       >
         {({ pressed }) => (
           <View style={{ opacity: pressed ? 0.68 : 1 }}>
             <WorkspaceRowBadge
-              icon="AlertTriangle"
-              label={`${badge.count} lingering`}
-              tone="warning"
+              icon={badgeConfig.icon}
+              label={badgeConfig.label}
+              tone={badgeConfig.tone}
             />
           </View>
         )}
       </Pressable>
-    );
-  }
-
-  const summaryParts: string[] = [];
-  if (badge.memoryLabel) summaryParts.push(`${badge.memoryLabel} memory`);
-  if (badge.cpuLabel) summaryParts.push(`${badge.cpuLabel} CPU`);
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`Inspect ${summaryParts.join(", ")} in workspace`}
-      onPress={(e) => {
-        e?.stopPropagation?.();
-        requestProcessMonitorModal({
-          scope: { kind: "workspace", workspaceId },
-          expandWorkspaceId: workspaceId,
-        });
-      }}
-    >
-      {({ pressed }) => (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            opacity: pressed ? 0.68 : 1,
-          }}
-        >
-          {badge.memoryLabel ? (
-            <WorkspaceRowBadge icon="MemoryStick" label={badge.memoryLabel} tone="muted" />
-          ) : null}
-          {badge.cpuLabel ? (
-            <WorkspaceRowBadge icon="Cpu" label={badge.cpuLabel} tone="muted" />
-          ) : null}
-        </View>
-      )}
-    </Pressable>
+    </NativeTooltip>
   );
 });

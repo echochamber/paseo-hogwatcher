@@ -1,4 +1,10 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import {
+  addBoundedSetEntry,
+  compareByMetric,
+  roundCpu,
+  setBoundedMapEntry,
+} from "../../shared/format";
 import type {
   AgentProcessGroup,
   ProcessItem,
@@ -12,9 +18,10 @@ import {
   type StickyAttributionRecord,
   type WorkspaceMeta,
   attributeProcesses,
+  sameProcessIdentity,
 } from "./attribution";
-import { ProcessActivityTracker, roundCpu } from "./idle";
-import { compileCommandPatterns } from "./patterns";
+import { ProcessActivityTracker } from "./idle";
+import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 
 export interface ProcessLookupEntry {
   item: ProcessItem;
@@ -37,7 +44,9 @@ export interface SnapshotSettings {
 
 const SNAPSHOT_CACHE_TTL_MS = 2500;
 const DETAILS_CACHE_TTL_MS = 15_000;
+const AGENT_REFRESH_CACHE_TTL_MS = 60_000;
 const MAX_TRACKED_ENDED_IDS = 2000;
+const MAX_CACHED_RESOLVED_AGENTS = 500;
 
 interface CachedProcessDetails {
   startedAtMs: number;
@@ -45,14 +54,37 @@ interface CachedProcessDetails {
   details: ProcessExtraDetails;
 }
 
-function addBoundedId(set: Set<string>, id: string): void {
-  if (set.has(id)) {
-    set.delete(id);
-  } else if (set.size >= MAX_TRACKED_ENDED_IDS) {
-    const oldest = set.values().next().value;
-    if (oldest !== undefined) set.delete(oldest);
+interface CachedResolvedAgent {
+  meta: AgentMeta | null;
+  fetchedAtMs: number;
+}
+
+function toAgentMeta(a: {
+  id: string;
+  workspaceId?: string | null;
+  title?: string | null;
+  status: string;
+  archivedAt?: string | null;
+}): AgentMeta {
+  return {
+    id: a.id,
+    workspaceId: a.workspaceId ?? null,
+    title: a.title || `Session ${a.id.slice(0, 8)}`,
+    status: a.status,
+    archivedAt: a.archivedAt ?? null,
+  };
+}
+
+function getOrCreateTabMap(
+  byWorkspace: Map<string, Map<string, AgentProcessGroup>>,
+  wsId: string,
+): Map<string, AgentProcessGroup> {
+  let wsTabs = byWorkspace.get(wsId);
+  if (!wsTabs) {
+    wsTabs = new Map();
+    byWorkspace.set(wsId, wsTabs);
   }
-  set.add(id);
+  return wsTabs;
 }
 
 async function listAllPages<T>(
@@ -109,21 +141,14 @@ async function listAllAgents(
 ): Promise<Map<string, AgentMeta>> {
   const entries = await listAllPages((cursor) =>
     paseo.agents.list({
-      filter: { includeArchived: true, includeInternal: true, includeBackground: true },
+      filter: { includeArchived: false, includeInternal: true, includeBackground: true },
       page: { limit: 200, ...(cursor ? { cursor } : {}) },
     }),
   );
 
   const map = new Map<string, AgentMeta>();
   for (const entry of entries) {
-    const a = entry.agent;
-    map.set(a.id, {
-      id: a.id,
-      workspaceId: a.workspaceId ?? null,
-      title: a.title || `Session ${a.id.slice(0, 8)}`,
-      status: a.status,
-      archivedAt: a.archivedAt ?? null,
-    });
+    map.set(entry.agent.id, toAgentMeta(entry.agent));
   }
   return map;
 }
@@ -131,12 +156,12 @@ async function listAllAgents(
 function addProcessToGroup(
   map: Map<string, AgentProcessGroup>,
   key: string,
-  create: () => AgentProcessGroup,
+  create: () => Omit<AgentProcessGroup, "staleCount" | "cpuPercent" | "rssKb" | "processes">,
   row: ProcessItem,
 ): AgentProcessGroup {
   let group = map.get(key);
   if (!group) {
-    group = create();
+    group = { ...create(), staleCount: 0, cpuPercent: 0, rssKb: 0, processes: [] };
     map.set(key, group);
   }
   group.cpuPercent = roundCpu(group.cpuPercent + row.cpuPercent);
@@ -148,13 +173,16 @@ function addProcessToGroup(
 
 export class SnapshotService {
   private readonly stickyByPid = new Map<number, StickyAttributionRecord>();
+  private readonly stableStartByPid = new Map<number, number>();
   private readonly activityTracker = new ProcessActivityTracker();
   private readonly knownEndedAgentIds = new Set<string>();
   private readonly knownArchivedWorkspaceIds = new Set<string>();
   private readonly detailsCache = new Map<number, CachedProcessDetails>();
+  private readonly resolvedAgentCache = new Map<string, CachedResolvedAgent>();
 
   private cached: SnapshotBundle | null = null;
   private inflight: Promise<SnapshotBundle> | null = null;
+  private pendingForceRefresh: Promise<SnapshotBundle> | null = null;
 
   constructor(
     private readonly inspector: ProcessInspector,
@@ -162,18 +190,21 @@ export class SnapshotService {
   ) {}
 
   markAgentEnded(agentId: string): void {
-    addBoundedId(this.knownEndedAgentIds, agentId);
+    addBoundedSetEntry(this.knownEndedAgentIds, agentId, MAX_TRACKED_ENDED_IDS);
+    this.resolvedAgentCache.delete(agentId);
     this.invalidate();
   }
 
   markAgentActive(agentId: string): void {
-    if (this.knownEndedAgentIds.delete(agentId)) {
+    const hadEnded = this.knownEndedAgentIds.delete(agentId);
+    const hadCached = this.resolvedAgentCache.delete(agentId);
+    if (hadEnded || hadCached) {
       this.invalidate();
     }
   }
 
   markWorkspaceArchived(workspaceId: string): void {
-    addBoundedId(this.knownArchivedWorkspaceIds, workspaceId);
+    addBoundedSetEntry(this.knownArchivedWorkspaceIds, workspaceId, MAX_TRACKED_ENDED_IDS);
     this.invalidate();
   }
 
@@ -189,10 +220,31 @@ export class SnapshotService {
     if (!forceRefresh && this.cached && nowMs - this.cached.completedAtMs < SNAPSHOT_CACHE_TTL_MS) {
       return this.cached;
     }
-    if (this.inflight && !forceRefresh) {
-      return this.inflight;
+    if (this.inflight) {
+      if (!forceRefresh) {
+        return this.inflight;
+      }
+      if (!this.pendingForceRefresh) {
+        const queued = this.inflight
+          .catch(() => undefined)
+          .then(() => this.startScan(paseo, true))
+          .finally(() => {
+            if (this.pendingForceRefresh === queued) {
+              this.pendingForceRefresh = null;
+            }
+          });
+        this.pendingForceRefresh = queued;
+      }
+      return this.pendingForceRefresh;
     }
 
+    return this.startScan(paseo, forceRefresh);
+  }
+
+  private startScan(
+    paseo: PluginHandlerContext["paseo"],
+    forceRefresh: boolean,
+  ): Promise<SnapshotBundle> {
     const promise = this.runScan(paseo, forceRefresh).finally(() => {
       if (this.inflight === promise) {
         this.inflight = null;
@@ -244,21 +296,40 @@ export class SnapshotService {
     const livePids = new Set<number>(observed.map((p) => p.pid));
     this.activityTracker.prune(livePids);
 
+    for (const pid of this.stableStartByPid.keys()) {
+      if (!livePids.has(pid)) {
+        this.stableStartByPid.delete(pid);
+      }
+    }
+    for (const proc of observed) {
+      const prevStart = this.stableStartByPid.get(proc.pid);
+      if (prevStart !== undefined && sameProcessIdentity(prevStart, proc.startedAtMs)) {
+        proc.startedAtMs = prevStart;
+      } else {
+        this.stableStartByPid.set(proc.pid, proc.startedAtMs);
+      }
+    }
+
     const attributed = attributeProcesses({
       observed,
       workspaces,
       agents,
       stickyByPid: this.stickyByPid,
       ignoreMatchers,
-      exemptMatchers,
     });
 
-    // Positively resolve any agentId present in process environments that wasn't in the paginated list.
+    // Positively resolve any agentId present in process environments that wasn't in the active list.
     const missingAgentIds = new Set<string>();
     for (const item of attributed) {
-      if (item.agentId && !agents.has(item.agentId) && !this.knownEndedAgentIds.has(item.agentId)) {
-        missingAgentIds.add(item.agentId);
+      if (!item.agentId || agents.has(item.agentId)) continue;
+      const cachedAgent = !forceRefresh ? this.resolvedAgentCache.get(item.agentId) : undefined;
+      if (cachedAgent && scanStartMs - cachedAgent.fetchedAtMs < AGENT_REFRESH_CACHE_TTL_MS) {
+        if (cachedAgent.meta) {
+          agents.set(item.agentId, cachedAgent.meta);
+        }
+        continue;
       }
+      missingAgentIds.add(item.agentId);
     }
     if (missingAgentIds.size > 0) {
       await Promise.all(
@@ -266,17 +337,29 @@ export class SnapshotService {
           try {
             const refreshed = await paseo.agents.ref(id).refresh();
             if (refreshed?.agent) {
-              const a = refreshed.agent;
-              agents.set(a.id, {
-                id: a.id,
-                workspaceId: a.workspaceId ?? null,
-                title: a.title || `Session ${a.id.slice(0, 8)}`,
-                status: a.status,
-                archivedAt: a.archivedAt ?? null,
-              });
+              const meta = toAgentMeta(refreshed.agent);
+              agents.set(meta.id, meta);
+              setBoundedMapEntry(
+                this.resolvedAgentCache,
+                id,
+                { meta, fetchedAtMs: scanStartMs },
+                MAX_CACHED_RESOLVED_AGENTS,
+              );
+            } else {
+              setBoundedMapEntry(
+                this.resolvedAgentCache,
+                id,
+                { meta: null, fetchedAtMs: scanStartMs },
+                MAX_CACHED_RESOLVED_AGENTS,
+              );
             }
           } catch {
-            // Leave absent -> will be classified as `unknown`, never bulk-killed.
+            setBoundedMapEntry(
+              this.resolvedAgentCache,
+              id,
+              { meta: null, fetchedAtMs: scanStartMs },
+              MAX_CACHED_RESOLVED_AGENTS,
+            );
           }
         }),
       );
@@ -295,7 +378,7 @@ export class SnapshotService {
       const isFresh =
         !forceRefresh &&
         cached !== undefined &&
-        cached.startedAtMs === ref.startedAtMs &&
+        sameProcessIdentity(cached.startedAtMs, ref.startedAtMs) &&
         scanStartMs - cached.fetchedAtMs < DETAILS_CACHE_TTL_MS;
       if (!isFresh) {
         staleDetailRefs.push(ref);
@@ -319,18 +402,49 @@ export class SnapshotService {
     const extraDetailsByPid = new Map<number, ProcessExtraDetails>();
     for (const item of attributed) {
       const entry = this.detailsCache.get(item.proc.pid);
-      if (entry && entry.startedAtMs === item.proc.startedAtMs) {
+      if (entry && sameProcessIdentity(entry.startedAtMs, item.proc.startedAtMs)) {
         extraDetailsByPid.set(item.proc.pid, entry.details);
       }
     }
 
+    // Mark parent wrappers of active TCP listeners so wrappers (e.g. fnm/pnpm/tsx) are not flagged idle,
+    // and collect inherited descendant listening ports so `port:<n>` rules cover `--watch` / supervisor parents.
+    const ppidByPid = new Map<number, number>();
+    for (const p of observed) ppidByPid.set(p.pid, p.ppid);
+    const directAgentRootPids = new Set<number>();
+    for (const item of attributed) {
+      if (item.isDirectAgentRoot) directAgentRootPids.add(item.proc.pid);
+    }
+    const pidsWithListeningDescendant = new Set<number>();
+    const inheritedPortsByPid = new Map<number, Set<string>>();
+    for (const [pid, details] of extraDetailsByPid) {
+      if (details.listeningPorts.length === 0) continue;
+      let cursor = ppidByPid.get(pid) ?? 0;
+      for (let depth = 0; depth < 16 && cursor > 1; depth += 1) {
+        if (directAgentRootPids.has(cursor)) break;
+        pidsWithListeningDescendant.add(cursor);
+        let portSet = inheritedPortsByPid.get(cursor);
+        if (!portSet) {
+          portSet = new Set<string>();
+          inheritedPortsByPid.set(cursor, portSet);
+        }
+        for (const port of details.listeningPorts) portSet.add(port);
+        const next = ppidByPid.get(cursor) ?? 0;
+        if (next === cursor) break;
+        cursor = next;
+      }
+    }
+    const portIgnoreMatchers = ignoreMatchers.filter((m) => m.port !== null);
+
     const lingeringMap = new Map<string, AgentProcessGroup>();
     const unknownMap = new Map<string, AgentProcessGroup>();
     const activeTabsByWorkspace = new Map<string, Map<string, AgentProcessGroup>>();
+    const sharedProjectByWsId = new Map<string, string | null>();
     const processByPid = new Map<number, ProcessLookupEntry>();
 
     let totalCpu = 0;
     let totalRssKb = 0;
+    let includedProcessCount = 0;
     let lingeringProcessCount = 0;
     let lingeringRssKb = 0;
     let staleProcessCount = 0;
@@ -366,32 +480,68 @@ export class SnapshotService {
         }
       }
 
+      const isSharedFolder = item.sharedProjectName !== undefined && item.workspaceId !== null;
       const isUnknownAgent =
         item.agentId !== null && !agent && !this.knownEndedAgentIds.has(item.agentId);
       const isUnknownWs =
+        !isSharedFolder &&
         item.agentId === null &&
         item.workspaceId !== null &&
         !ws &&
         !this.knownArchivedWorkspaceIds.has(item.workspaceId);
 
-      const isConfirmedLingering =
-        !item.exempt && (item.agentId ? positivelyEndedAgent : positivelyArchivedWs);
-
       const extras = extraDetailsByPid.get(item.proc.pid);
       const listeningPorts = extras?.listeningPorts ?? [];
       const lastOutputAgoSeconds = extras?.lastOutputAgoSeconds ?? null;
+      const inheritedPorts = inheritedPortsByPid.get(item.proc.pid);
+      const effectivePorts =
+        inheritedPorts && inheritedPorts.size > 0
+          ? [...new Set([...listeningPorts, ...inheritedPorts])]
+          : listeningPorts;
+
+      if (
+        portIgnoreMatchers.length > 0 &&
+        matchesAnyPattern(
+          portIgnoreMatchers,
+          item.proc.commandLine,
+          item.proc.displayCommand,
+          effectivePorts,
+        )
+      ) {
+        continue;
+      }
+
+      const matchedExemptPattern = findMatchingPattern(
+        exemptMatchers,
+        item.proc.commandLine,
+        item.proc.displayCommand,
+        effectivePorts,
+      );
+      const isExempt = matchedExemptPattern !== null;
+
+      const isConfirmedLingering =
+        !isExempt && (item.agentId ? positivelyEndedAgent : positivelyArchivedWs);
+
+      const fallsToWorkspace =
+        !item.agentId ||
+        (!isConfirmedLingering && !isUnknownAgent && !(agent && !positivelyEndedAgent));
+      if (fallsToWorkspace && !isSharedFolder && (!ws || ws.archived) && isExempt) {
+        continue;
+      }
 
       const { cpuPercent, stale, staleLabel } = this.activityTracker.evaluate({
         proc: item.proc,
         nowMs: scanStartMs,
         isLingering: isConfirmedLingering || isUnknownAgent || isUnknownWs,
         isDirectAgentRoot: item.isDirectAgentRoot,
-        exempt: item.exempt,
+        exempt: isExempt,
         listeningPorts,
+        hasListeningDescendant: pidsWithListeningDescendant.has(item.proc.pid),
         lastOutputAgoSeconds,
         staleIdleMinutes: currentSettings.staleIdleMinutes,
       });
 
+      includedProcessCount += 1;
       totalCpu += cpuPercent;
       totalRssKb += item.proc.rssKb;
       if (stale) staleProcessCount += 1;
@@ -399,7 +549,7 @@ export class SnapshotService {
       // Never bulk-stop cwd-only matches, unknown sessions, exempt processes, or zombies.
       const bulkStoppable =
         item.attribution !== "cwd" &&
-        !item.exempt &&
+        !isExempt &&
         !isUnknownAgent &&
         !isUnknownWs &&
         item.proc.stateFlag !== "zombie" &&
@@ -424,6 +574,8 @@ export class SnapshotService {
         stale,
         staleLabel,
         bulkStoppable,
+        isDirectAgentRoot: item.isDirectAgentRoot,
+        matchedExemptPattern,
       };
 
       processByPid.set(item.proc.pid, {
@@ -455,10 +607,6 @@ export class SnapshotService {
               status: statusLabel,
               lingering: true,
               unknown: false,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -479,10 +627,6 @@ export class SnapshotService {
               status: "unknown",
               lingering: false,
               unknown: true,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -491,13 +635,8 @@ export class SnapshotService {
 
         if (agent && !positivelyEndedAgent) {
           const wsId = item.workspaceId ?? agent.workspaceId ?? "unknown";
-          let wsTabs = activeTabsByWorkspace.get(wsId);
-          if (!wsTabs) {
-            wsTabs = new Map();
-            activeTabsByWorkspace.set(wsId, wsTabs);
-          }
           addProcessToGroup(
-            wsTabs,
+            getOrCreateTabMap(activeTabsByWorkspace, wsId),
             item.agentId,
             () => ({
               id: item.agentId!,
@@ -509,10 +648,6 @@ export class SnapshotService {
               status: agent.status,
               lingering: false,
               unknown: false,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -522,8 +657,29 @@ export class SnapshotService {
       }
 
       const wsId = item.workspaceId ?? "unknown";
+      if (isSharedFolder) {
+        sharedProjectByWsId.set(wsId, item.sharedProjectName ?? null);
+        const groupKey = `shared-cwd:${wsId}`;
+        addProcessToGroup(
+          getOrCreateTabMap(activeTabsByWorkspace, wsId),
+          groupKey,
+          () => ({
+            id: groupKey,
+            kind: "workspace_cwd",
+            agentId: null,
+            workspaceId: wsId,
+            title: "Shared folder",
+            subtitle: null,
+            status: null,
+            lingering: false,
+            unknown: false,
+          }),
+          processRow,
+        );
+        continue;
+      }
+
       if (!ws || ws.archived) {
-        if (item.exempt) continue;
         if (positivelyArchivedWs) {
           lingeringProcessCount += 1;
           lingeringRssKb += item.proc.rssKb;
@@ -540,10 +696,6 @@ export class SnapshotService {
               status: "archived",
               lingering: true,
               unknown: false,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -561,10 +713,6 @@ export class SnapshotService {
               status: "unknown",
               lingering: false,
               unknown: true,
-              staleCount: 0,
-              cpuPercent: 0,
-              rssKb: 0,
-              processes: [],
             }),
             processRow,
           );
@@ -572,14 +720,9 @@ export class SnapshotService {
         continue;
       }
 
-      let wsTabs = activeTabsByWorkspace.get(wsId);
-      if (!wsTabs) {
-        wsTabs = new Map();
-        activeTabsByWorkspace.set(wsId, wsTabs);
-      }
       const groupKey = item.attribution === "cwd" ? `cwd:${wsId}` : `terminal:${wsId}`;
       addProcessToGroup(
-        wsTabs,
+        getOrCreateTabMap(activeTabsByWorkspace, wsId),
         groupKey,
         () => ({
           id: groupKey,
@@ -591,22 +734,19 @@ export class SnapshotService {
           status: null,
           lingering: false,
           unknown: false,
-          staleCount: 0,
-          cpuPercent: 0,
-          rssKb: 0,
-          processes: [],
         }),
         processRow,
       );
     }
 
+    const byMemory = compareByMetric("memory");
     const lingeringSessions = [...lingeringMap.values()]
-      .map((g) => ({ ...g, processes: g.processes.sort((a, b) => b.rssKb - a.rssKb) }))
-      .sort((a, b) => b.rssKb - a.rssKb);
+      .map((g) => ({ ...g, processes: g.processes.sort(byMemory) }))
+      .sort(byMemory);
 
     const unknownSessions = [...unknownMap.values()]
-      .map((g) => ({ ...g, processes: g.processes.sort((a, b) => b.rssKb - a.rssKb) }))
-      .sort((a, b) => b.rssKb - a.rssKb);
+      .map((g) => ({ ...g, processes: g.processes.sort(byMemory) }))
+      .sort(byMemory);
 
     const lingeringCountByWorkspace = new Map<string, number>();
     for (const session of lingeringSessions) {
@@ -621,18 +761,19 @@ export class SnapshotService {
     for (const [wsId, tabMap] of activeTabsByWorkspace) {
       const ws = workspaces.get(wsId);
       const tabs = [...tabMap.values()]
-        .map((tab) => ({ ...tab, processes: tab.processes.sort((a, b) => b.rssKb - a.rssKb) }))
-        .sort((a, b) => b.rssKb - a.rssKb);
+        .map((tab) => ({ ...tab, processes: tab.processes.sort(byMemory) }))
+        .sort(byMemory);
       const wsCpu = roundCpu(tabs.reduce((sum, t) => sum + t.cpuPercent, 0));
       const wsRss = tabs.reduce((sum, t) => sum + t.rssKb, 0);
       const wsCount = tabs.reduce((sum, t) => sum + t.processes.length, 0);
       const wsStale = tabs.reduce((sum, t) => sum + t.staleCount, 0);
       const wsLingering = lingeringCountByWorkspace.get(wsId) ?? 0;
 
+      const isShared = sharedProjectByWsId.has(wsId);
       activeWorkspaces.push({
         workspaceId: wsId,
-        projectName: ws?.projectName ?? null,
-        workspaceName: ws?.name ?? wsId.slice(0, 8),
+        projectName: isShared ? (sharedProjectByWsId.get(wsId) ?? null) : (ws?.projectName ?? null),
+        workspaceName: isShared ? "Shared folder" : (ws?.name ?? wsId.slice(0, 8)),
         cpuPercent: wsCpu,
         rssKb: wsRss,
         processCount: wsCount,
@@ -641,7 +782,7 @@ export class SnapshotService {
         tabs,
       });
     }
-    activeWorkspaces.sort((a, b) => b.rssKb - a.rssKb);
+    activeWorkspaces.sort(byMemory);
 
     const completedAtMs = Date.now();
     const bundle: SnapshotBundle = {
@@ -651,7 +792,7 @@ export class SnapshotService {
         capabilities,
         totalCpuPercent: roundCpu(totalCpu),
         totalRssKb,
-        totalProcessCount: attributed.length,
+        totalProcessCount: includedProcessCount,
         lingeringProcessCount,
         lingeringRssKb,
         staleProcessCount,

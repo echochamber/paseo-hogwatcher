@@ -51,11 +51,14 @@ jobs:
       - name: Unit tests
         run: pnpm test
 
+      - name: Verify README.noslop.json
+        run: node scripts/verify-readme.mjs
+
       - name: Paseo plugin contract checks
         run: |
           set -euo pipefail
           # 1. Cross-platform React Native client boundary check (no DOM globals or HTML attrs).
-          if grep -rnE '(document\.|window\.|localStorage|navigator\.|className=|onClick=)' client/; then
+          if grep -rnE --exclude=web.ts '(document\.|window\.|localStorage|navigator\.|className=|onClick=)' client/; then
             echo "::error::Client code must remain React Native cross-platform (found DOM/HTML reference outside client/web.ts)."
             exit 1
           fi

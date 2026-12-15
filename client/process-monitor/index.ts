@@ -13,7 +13,7 @@ export function registerProcessMonitor(client: PluginClientContext) {
   cleanups.push(
     client.addScreen({
       id: "processes",
-      title: "Session Processes",
+      title: "Hogwatcher Processes",
       Component: createProcessMonitorScreen(client),
     }),
   );
@@ -49,11 +49,53 @@ export function registerProcessMonitor(client: PluginClientContext) {
   cleanups.push(
     client.addAction({
       id: "process.monitor",
-      title: "Session Processes (CPU & memory)",
+      title: "Open Hogwatcher Processes",
       icon: "Activity",
       context: "global",
       run({ openScreen }) {
         if (!requestProcessMonitorModal()) {
+          openScreen({ screenId: "processes" });
+        }
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addAction({
+      id: "process.monitor.session",
+      title: "Open Hogwatcher Processes for current session",
+      icon: "Activity",
+      context: "agent",
+      run({ agent, workspace, openScreen }) {
+        if (
+          !requestProcessMonitorModal({
+            scope: {
+              kind: "session",
+              sessionId: agent.id,
+              workspaceId: workspace?.id ?? null,
+            },
+            expandWorkspaceId: workspace?.id,
+          })
+        ) {
+          openScreen({ screenId: "processes" });
+        }
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addAction({
+      id: "process.monitor.workspace",
+      title: "Open Hogwatcher Processes for current workspace",
+      icon: "Activity",
+      context: "workspace",
+      run({ workspace, openScreen }) {
+        if (
+          !requestProcessMonitorModal({
+            scope: { kind: "workspace", workspaceId: workspace.id },
+            expandWorkspaceId: workspace.id,
+          })
+        ) {
           openScreen({ screenId: "processes" });
         }
       },
@@ -72,6 +114,22 @@ export function registerProcessMonitor(client: PluginClientContext) {
       id: "process-monitor",
       action: "process.monitor",
       keywords: ["hogwatcher", "process", "cpu", "memory", "ram", "lingering", "residual", "kill"],
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "process-monitor-session",
+      action: "process.monitor.session",
+      keywords: ["hogwatcher", "process", "session", "agent", "cpu", "memory", "ram"],
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "process-monitor-workspace",
+      action: "process.monitor.workspace",
+      keywords: ["hogwatcher", "process", "workspace", "cpu", "memory", "ram"],
     }),
   );
 

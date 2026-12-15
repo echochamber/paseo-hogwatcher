@@ -1,4 +1,8 @@
 import type { ProcessRef } from "../../shared/process-monitor";
+import {
+  collectBulkIdleProcesses,
+  collectBulkResidualProcesses,
+} from "../../shared/process-monitor/scope";
 import type { ProcessInspector } from "../platform/types";
 import { sameProcessIdentity } from "./attribution";
 import type { SnapshotBundle } from "./snapshot";
@@ -27,27 +31,40 @@ export async function executeStop(params: {
   const resolvedTargets: ProcessRef[] = [];
 
   if (scope === "residual") {
-    for (const session of snapshot.data.lingeringSessions) {
-      if (session.unknown) continue;
-      for (const proc of session.processes) {
-        if (!proc.bulkStoppable) continue;
-        resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
-      }
+    for (const proc of collectBulkResidualProcesses(snapshot.data.lingeringSessions)) {
+      resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
     }
   } else if (scope === "idle") {
-    for (const ws of snapshot.data.activeWorkspaces) {
-      for (const tab of ws.tabs) {
-        for (const proc of tab.processes) {
-          if (!proc.stale || !proc.bulkStoppable) continue;
-          resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
-        }
-      }
+    for (const proc of collectBulkIdleProcesses(snapshot.data.activeWorkspaces)) {
+      resolvedTargets.push({ pid: proc.pid, startedAtMs: proc.startedAtMs });
     }
   } else {
     for (const target of targets ?? []) {
       resolvedTargets.push(target);
     }
   }
+
+  // Order targets top-down (parents before children) so supervisors (--watch, nodemon, pnpm)
+  // receive SIGTERM before their children and cannot respawn them.
+  const targetPidSet = new Set(resolvedTargets.map((t) => t.pid));
+  const depthCache = new Map<number, number>();
+  const getDepth = (pid: number): number => {
+    const cached = depthCache.get(pid);
+    if (cached !== undefined) return cached;
+    let depth = 0;
+    let cursor = snapshot.processByPid.get(pid)?.item.ppid ?? 0;
+    const seen = new Set<number>([pid]);
+    for (let steps = 0; steps < 32 && cursor > 1 && !seen.has(cursor); steps += 1) {
+      seen.add(cursor);
+      if (targetPidSet.has(cursor)) {
+        depth += 1;
+      }
+      cursor = snapshot.processByPid.get(cursor)?.item.ppid ?? 0;
+    }
+    depthCache.set(pid, depth);
+    return depth;
+  };
+  resolvedTargets.sort((a, b) => getDepth(a.pid) - getDepth(b.pid));
 
   const seenPids = new Set<number>();
   for (const ref of resolvedTargets) {

@@ -145,8 +145,9 @@ require_fresh_release_script
 
 dev_sha=$(git -C "$repo_root" rev-parse origin/dev)
 main_sha=$(git -C "$repo_root" rev-parse origin/main)
-ahead=$(git -C "$repo_root" rev-list --count origin/main..origin/dev)
-behind=$(git -C "$repo_root" rev-list --count origin/dev..origin/main)
+ahead=$(git -C "$repo_root" rev-list --no-merges --count origin/main..origin/dev)
+# Ignore merge commits on main (dev -> main release PRs use merge commits, while dev is squash-only).
+behind=$(git -C "$repo_root" rev-list --no-merges --count origin/dev..origin/main)
 dev_version=$(git -C "$repo_root" show origin/dev:package.json | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(d.version);')
 tag="v$dev_version"
 tag_exists=0
@@ -198,10 +199,11 @@ fi
 
 ((behind == 0)) || die "origin/dev (${dev_sha:0:7}) is behind origin/main (${main_sha:0:7}) by $behind commit(s). Reconcile dev first."
 
-if [[ -n $ci_sha && $ci_sha == "$dev_sha" ]]; then
-  if [[ $ci_status != "completed" || $ci_conclusion != "success" ]]; then
-    die "Latest CI on origin/dev HEAD (${dev_sha:0:7}) is $ci_status/$ci_conclusion ($ci_url). Wait for green CI before releasing."
-  fi
+if [[ -z $ci_sha || $ci_sha != "$dev_sha" ]]; then
+  die "No completed CI run found for origin/dev HEAD (${dev_sha:0:7}). Wait for green CI before releasing."
+fi
+if [[ $ci_status != "completed" || $ci_conclusion != "success" ]]; then
+  die "Latest CI on origin/dev HEAD (${dev_sha:0:7}) is $ci_status/$ci_conclusion ($ci_url). Wait for green CI before releasing."
 fi
 
 if [[ $mode == "release" ]]; then

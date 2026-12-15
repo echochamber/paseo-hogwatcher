@@ -1,0 +1,207 @@
+{
+  "type": "readme",
+  "name": "Paseo Hogwatcher",
+  "what": "A Paseo plugin that tracks RAM, CPU, and uptime per workspace, flags residual or idle processes, and lets you inspect or kill them.",
+  "for": "Use this plugin if you run Paseo on macOS or Linux and want to spot runaway dev servers, orphaned processes, or high-RAM workspaces.",
+  "elsewhere": [
+    {
+      "if": "You want Paseo itself rather than a plugin",
+      "go": "see [paseo.sh](https://paseo.sh)."
+    },
+    {
+      "if": "You need Windows process attribution",
+      "go": "see [win32.ts](server/platform/win32.ts) for current status (unsupported)."
+    }
+  ],
+  "visitors": [
+    {
+      "who": "A Paseo user on macOS whose dev servers keep running after closing workspaces",
+      "stays": true
+    },
+    {
+      "who": "A developer installing Paseo for the first time",
+      "stays": false
+    }
+  ],
+  "questions": [
+    {
+      "q": "How do I install Hogwatcher in Paseo?",
+      "a": "Run `paseo plugin add git:echochamber/paseo-hogwatcher --ref main`."
+    },
+    {
+      "q": "Which operating systems does Hogwatcher support?",
+      "a": "macOS (via `ps` and `lsof`) and Linux (via `/proc`) on Paseo `>=0.20.2`. Windows currently reports unsupported."
+    },
+    {
+      "q": "How do I run tests locally?",
+      "a": "Run `pnpm install`, `pnpm run typecheck`, and `pnpm test`."
+    }
+  ],
+  "sections": [
+    {
+      "id": "install",
+      "heading": "Install in Paseo",
+      "lead": "Requires Paseo `>=0.20.2` on macOS or Linux.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "paseo plugin add git:echochamber/paseo-hogwatcher --ref main",
+              "does": "Install the latest release from GitHub"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "![Hogwatcher Processes modal: residual processes, session jump, and idle alerts](assets/screenshot-annotated-en.png)\n\n![Hogwatcher Processes modal: process groups and inline actions](assets/screenshot-actions-annotated-en.png)"
+        }
+      ]
+    },
+    {
+      "id": "what-it-shows",
+      "heading": "What Hogwatcher tracks",
+      "lead": "Open the process monitor with `Cmd+Opt+Shift+P` (`Ctrl+Alt+Shift+P`), the Command Center, or the sidebar footer.",
+      "blocks": [
+        {
+          "type": "list",
+          "items": [
+            {
+              "name": "Residual processes",
+              "says": "Pins processes from closed or archived sessions at the top with inline Kill and bulk Kill all."
+            },
+            {
+              "name": "Active workspaces and process groups",
+              "says": "Groups processes by repo and workspace, sorts by RAM, CPU, or Time, and drills into multi-process groups."
+            },
+            {
+              "name": "Process details and allowlist",
+              "says": "Shows full command copy, shell inspect command, ports, POSIX state, attribution source, and one-click allowlist rules."
+            },
+            {
+              "name": "Idle detection and Explain",
+              "says": "Flags quiet or hung processes while exempting listeners and live shells; Explain spawns a read-only agent to advise."
+            },
+            {
+              "name": "Sidebar badges and agent tool",
+              "says": "Shows per-workspace RAM, CPU, and residual badges in the sidebar, plus an opt-in `hogwatcher_processes` tool."
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "![Hogwatcher sidebar badges and footer](assets/screenshot-sidebar-annotated-en.png)\n\n![Hogwatcher Process Details view](assets/screenshot-details-annotated-en.png)\n\n![Hogwatcher Allowlisted processes settings editor](assets/screenshot-settings-allowlist-annotated-en.png)"
+        }
+      ]
+    },
+    {
+      "id": "platforms",
+      "heading": "Platform support",
+      "lead": "Process inspection runs in the Paseo daemon using native OS tools.",
+      "blocks": [
+        {
+          "type": "table",
+          "columns": [
+            "OS",
+            "Data source",
+            "Notes"
+          ],
+          "rows": [
+            [
+              "macOS",
+              "`ps` and `lsof`",
+              "Reads env, cwd, TCP ports, and states; skips `launchd` services."
+            ],
+            [
+              "Linux",
+              "`/proc`",
+              "Reads `/proc` directly with no external tools; skips systemd services."
+            ],
+            [
+              "Windows",
+              "Unsupported",
+              "Reports unsupported until session env and cwd attribution are available."
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "develop",
+      "heading": "Develop locally",
+      "lead": "Install dependencies, run checks, and reload the plugin from your checkout.",
+      "blocks": [
+        {
+          "type": "commands",
+          "lines": [
+            {
+              "run": "pnpm install",
+              "does": "Install dev dependencies"
+            },
+            {
+              "run": "pnpm run typecheck",
+              "does": "Run TypeScript typecheck"
+            },
+            {
+              "run": "pnpm test",
+              "does": "Run parser and classifier unit tests"
+            },
+            {
+              "run": "paseo plugin install /path/to/paseo-hogwatcher",
+              "does": "Register your local checkout in Paseo"
+            },
+            {
+              "run": "paseo plugin reload hogwatcher",
+              "does": "Reload client and server bundles after edits"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "releases",
+      "heading": "Branching and releases",
+      "lead": "Changes land on `dev` by squash merge and promote to `main` to cut a release.",
+      "blocks": [
+        {
+          "type": "commands",
+          "collapsed": "Release helper commands",
+          "lines": [
+            {
+              "run": "scripts/release.sh --status",
+              "does": "Check dev vs main, tag state, and CI"
+            },
+            {
+              "run": "scripts/release.sh --bump patch",
+              "does": "Open a version-bump PR into dev"
+            },
+            {
+              "run": "scripts/release.sh --watch",
+              "does": "Open the dev-to-main release PR and watch it"
+            }
+          ]
+        },
+        {
+          "type": "links",
+          "items": [
+            {
+              "to": "OVERVIEW.md",
+              "title": "Plugin overview",
+              "for": "Paseo plugin registry description."
+            },
+            {
+              "to": ".github/workflows/ci.yml",
+              "title": "CI workflow",
+              "for": "Typecheck, unit tests, React Native boundary checks, and tarball validation."
+            },
+            {
+              "to": "LICENSE",
+              "title": "Apache-2.0 License",
+              "for": "License terms."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

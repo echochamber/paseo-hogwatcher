@@ -1,4 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import { formatElapsedHms } from "../../shared/format";
 import type { PlatformCapabilities, ProcessRef } from "../../shared/process-monitor";
@@ -9,8 +11,6 @@ import type {
   ProcessInspector,
   StopResult,
 } from "./types";
-
-const END_MARKER = "__HOGWATCHER_END__";
 
 interface RawWin32Process {
   ProcessId?: number;
@@ -88,20 +88,20 @@ export function parseWin32ProcessJson(rawJson: string, nowMs: number): ObservedP
   return results;
 }
 
-const WIN32_QUERY_LINE = [
+const WIN32_QUERY_BODY = [
   `$p = Get-CimInstance Win32_Process | ForEach-Object {`,
   `  $ms = if ($_.CreationDate) { [int64]([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { 0 };`,
   `  [PSCustomObject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; CommandLine = $_.CommandLine; WorkingSetSize = $_.WorkingSetSize; KernelModeTime = $_.KernelModeTime; UserModeTime = $_.UserModeTime; CreationDateMs = $ms }`,
   `};`,
   `if ($p) { $p | ConvertTo-Json -Compress -Depth 2 } else { '[]' };`,
-  `Write-Output '${END_MARKER}'`,
 ].join(" ");
 
 export function createWin32Inspector(): ProcessInspector {
   const capabilities: PlatformCapabilities = {
     platform: "win32",
-    supported: true,
-    unsupportedReason: null,
+    supported: false,
+    unsupportedReason:
+      "Windows process monitoring is not yet supported because per-process session environment and working directory inspection are unavailable.",
     env: false,
     cwd: false,
     state: false,
@@ -125,18 +125,31 @@ export function createWin32Inspector(): ProcessInspector {
           ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
           { stdio: "pipe", windowsHide: true },
         );
+        const teardown = () => {
+          if (helper === child) {
+            helper = null;
+            void terminateProcess(child).catch(() => {});
+          }
+        };
+        child.on("error", teardown);
+        child.stdin.on("error", teardown);
+        child.stderr.on("error", () => {});
+        child.stderr.resume();
+        child.once("exit", () => {
+          if (helper === child) helper = null;
+        });
+
         const ready = await new Promise<boolean>((resolve) => {
-          const onError = () => resolve(false);
-          child.once("error", onError);
+          const onStartFailure = () => resolve(false);
+          child.once("error", onStartFailure);
+          child.once("exit", onStartFailure);
           setTimeout(() => {
-            child.off("error", onError);
+            child.off("error", onStartFailure);
+            child.off("exit", onStartFailure);
             resolve(child.exitCode === null);
           }, 150);
         });
         if (ready) {
-          child.once("exit", () => {
-            if (helper === child) helper = null;
-          });
           helper = child;
           return child;
         }
@@ -153,6 +166,10 @@ export function createWin32Inspector(): ProcessInspector {
   }
 
   function runQuery(child: ChildProcessWithoutNullStreams): Promise<string> {
+    const marker = `__HOGWATCHER_END_${randomBytes(8).toString("hex")}__`;
+    const markerRe = new RegExp(`(?:^|\\r?\\n)${marker}(?:\\r?\\n|$)`);
+    const decoder = new StringDecoder("utf8");
+
     return new Promise((resolve, reject) => {
       let buffer = "";
       const timer = setTimeout(() => {
@@ -161,16 +178,16 @@ export function createWin32Inspector(): ProcessInspector {
       }, 10_000);
 
       const onData = (chunk: Buffer) => {
-        buffer += chunk.toString("utf8");
-        const markerIdx = buffer.indexOf(END_MARKER);
-        if (markerIdx !== -1) {
-          const payload = buffer.slice(0, markerIdx).trim();
+        buffer += decoder.write(chunk);
+        const match = markerRe.exec(buffer);
+        if (match) {
+          const payload = buffer.slice(0, match.index).trim();
           cleanup();
           resolve(payload);
         }
       };
 
-      const onExit = () => {
+      const onFailure = () => {
         cleanup();
         reject(new Error("Windows process helper exited unexpectedly."));
       };
@@ -178,12 +195,16 @@ export function createWin32Inspector(): ProcessInspector {
       const cleanup = () => {
         clearTimeout(timer);
         child.stdout.off("data", onData);
-        child.off("exit", onExit);
+        child.off("exit", onFailure);
+        child.off("error", onFailure);
+        child.stdin.off("error", onFailure);
       };
 
       child.stdout.on("data", onData);
-      child.once("exit", onExit);
-      child.stdin.write(`${WIN32_QUERY_LINE}\n`);
+      child.once("exit", onFailure);
+      child.once("error", onFailure);
+      child.stdin.once("error", onFailure);
+      child.stdin.write(`${WIN32_QUERY_BODY} Write-Output '${marker}'\n`);
     });
   }
 

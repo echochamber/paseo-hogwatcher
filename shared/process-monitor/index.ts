@@ -53,6 +53,8 @@ export const processItemSchema = z.object({
   stale: z.boolean(),
   staleLabel: z.string().nullable(),
   bulkStoppable: z.boolean(),
+  isDirectAgentRoot: z.boolean().optional(),
+  matchedExemptPattern: z.string().nullable().optional(),
 });
 export type ProcessItem = z.infer<typeof processItemSchema>;
 
@@ -101,13 +103,15 @@ export const processSnapshotSchema = z.object({
 });
 export type ProcessSnapshot = z.infer<typeof processSnapshotSchema>;
 
+export const DEFAULT_INVESTIGATOR_PROVIDER = "claude/claude-sonnet-5-5";
+
 export const hogwatcherSettings = defineSettings({
   id: "hogwatcher",
   scope: "host",
   version: 1,
   schema: z.object({
-    provider: z.string().default(""),
-    modeId: z.string().default(""),
+    provider: z.string().default(DEFAULT_INVESTIGATOR_PROVIDER),
+    modeId: z.string().default("auto"),
     thinkingOptionId: z.string().default("medium"),
     extraInstructions: z.string().default(""),
     ignorePatterns: z.string().default(""),
@@ -119,6 +123,11 @@ export const hogwatcherSettings = defineSettings({
     enableAgentTool: z.boolean().default(false),
   }),
 });
+
+export type HogwatcherSettingsValues = z.infer<typeof hogwatcherSettings.schema>;
+
+export const DEFAULT_HOGWATCHER_SETTINGS: HogwatcherSettingsValues =
+  hogwatcherSettings.schema.parse({});
 
 export const processSnapshotRpc = defineRpc({
   name: "process-monitor.snapshot",

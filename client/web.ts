@@ -1,18 +1,40 @@
 import { Platform } from "react-native";
 
-interface HtmlTitleTarget {
-  setAttribute?: (name: string, value: string) => void;
-  removeAttribute?: (name: string) => void;
+export function hasTextSelectionWeb(): boolean {
+  if (Platform.OS !== "web") return false;
+  const g = globalThis as { getSelection?: () => { toString?: () => string } | null };
+  const selected = g.getSelection?.()?.toString?.() ?? "";
+  return selected.length > 0;
 }
 
-/** Attaches a native HTML `title` hover tooltip on web/desktop; no-op on native mobile. */
-export function attachNativeHoverTitle(node: unknown, title: string | undefined): void {
-  if (Platform.OS !== "web" || !node || typeof node !== "object") return;
-  const el = node as HtmlTitleTarget;
-  if (typeof el.setAttribute !== "function") return;
-  if (title) {
-    el.setAttribute("title", title);
-  } else if (typeof el.removeAttribute === "function") {
-    el.removeAttribute("title");
+export function listenOutsideDismissWeb(
+  getContainer: () => unknown,
+  onDismiss: () => void,
+): () => void {
+  if (Platform.OS !== "web" || typeof document === "undefined") {
+    return () => {};
   }
+
+  const handlePointerDown = (event: Event) => {
+    const node = getContainer() as {
+      contains?: (target: EventTarget | null) => boolean;
+    } | null;
+    if (node?.contains && event.target && node.contains(event.target)) {
+      return;
+    }
+    onDismiss();
+  };
+
+  const handleKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      onDismiss();
+    }
+  };
+
+  document.addEventListener("pointerdown", handlePointerDown, true);
+  document.addEventListener("keydown", handleKeyDown, true);
+  return () => {
+    document.removeEventListener("pointerdown", handlePointerDown, true);
+    document.removeEventListener("keydown", handleKeyDown, true);
+  };
 }

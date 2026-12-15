@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
-  classifyPosixStateFlag,
+  extractDarwinExecutable,
   parseDarwinPsEnvOutput,
   parseDarwinPsOutput,
   parseLsofListeningPorts,
   parsePsDuration,
 } from "./darwin";
+import { classifyPosixStateFlag } from "./posix";
 import {
   isDistinctSystemdServiceCgroup,
   parseProcCmdline,
@@ -20,6 +21,7 @@ import {
   summarizeCommandLine,
   tokenizeCommandLine,
 } from "./paths";
+import { buildInspectProcessCommand } from "../../shared/format";
 import { parseWin32ProcessJson } from "./win32";
 
 describe("darwin parsers", () => {
@@ -94,6 +96,48 @@ describe("darwin parsers", () => {
     const ports = parseLsofListeningPorts(lsofOut);
     assert.deepEqual(ports.get(200), [":3000", ":8080"]);
     assert.deepEqual(ports.get(201), [":5173"]);
+  });
+
+  it("parses optional lstart timestamps including single-digit days and keeps commandLine clean", () => {
+    const psOut = [
+      "301 1 0.5 10240 01:00:00 00:00:02 S Fri Dec  4 20:34:30 2026 node server.mjs --port 3000",
+      "302 1 0.0 5120 00:10:00 00:00:01 S python3 -m http.server",
+    ].join("\n");
+    const parsed = parseDarwinPsOutput(psOut);
+    assert.equal(parsed.size, 2);
+    assert.equal(parsed.get(301)!.startedAtMs, Date.parse("Fri Dec  4 20:34:30 2026"));
+    assert.equal(parsed.get(301)!.commandLine, "node server.mjs --port 3000");
+    assert.equal(parsed.get(302)!.startedAtMs, null);
+    assert.equal(parsed.get(302)!.commandLine, "python3 -m http.server");
+  });
+
+  it("skips env parsing when knownCommandLine is missing or does not match", () => {
+    const commandByPid = new Map([
+      [401, { commandLine: "node server.js" }],
+      [402, { commandLine: "python3 expected.py" }],
+    ]);
+    const envOut = [
+      "400 unknown-cmd PASEO_AGENT_ID=agt_missing",
+      "401 node server.js PASEO_AGENT_ID=agt_match",
+      "402 python3 other.py PASEO_AGENT_ID=agt_mismatch",
+    ].join("\n");
+    const envs = parseDarwinPsEnvOutput(envOut, commandByPid);
+    assert.equal(envs.get(400), undefined);
+    assert.deepEqual(envs.get(401), {
+      paseoEnv: { agentId: "agt_match", workspaceId: null },
+      osManagedService: false,
+    });
+    assert.equal(envs.get(402), undefined);
+  });
+
+  it("preserves macOS .app bundle executable paths that contain spaces", () => {
+    assert.equal(
+      extractDarwinExecutable(
+        "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --type=renderer",
+      ),
+      "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+    );
+    assert.equal(extractDarwinExecutable("/opt/homebrew/bin/node server.js"), "/opt/homebrew/bin/node");
   });
 });
 
@@ -229,6 +273,23 @@ describe("win32 parsers and cross-platform path helpers", () => {
     assert.equal(isInsideDir("c:\\Users\\Alex\\Repo\\sub", "C:\\Users\\Alex\\Repo", "win32"), true);
     assert.equal(isInsideDir("C:\\Users\\Alex\\Repo2", "C:\\Users\\Alex\\Repo", "win32"), false);
     assert.equal(isInsideDir("/Users/alex/repo/sub", "/Users/alex/repo", "darwin"), true);
+    assert.equal(isInsideDir("/Users/alex/repo/..cache", "/Users/alex/repo", "darwin"), true);
+    assert.equal(isInsideDir("/Users/alex/repo/..", "/Users/alex/repo", "darwin"), false);
     assert.equal(isInsideDir("/Users/alex/repo-other", "/Users/alex/repo", "darwin"), false);
+  });
+
+  it("builds OS-appropriate terminal inspect commands per platform", () => {
+    assert.equal(
+      buildInspectProcessCommand(4242, "darwin"),
+      "ps -ww -o pid,ppid,pcpu,rss,etime,stat,command -p 4242",
+    );
+    assert.equal(
+      buildInspectProcessCommand(4242, "linux"),
+      "ps -ww -o pid,ppid,pcpu,rss,etime,stat,args -p 4242",
+    );
+    assert.match(
+      buildInspectProcessCommand(4242, "win32"),
+      /^Get-CimInstance Win32_Process -Filter "ProcessId=4242"/,
+    );
   });
 });

@@ -1,8 +1,8 @@
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import { execCommand } from "@getpaseo/plugin/server";
-import { formatElapsedHms } from "../../shared/format";
+import { collectUniquePorts, formatElapsedHms } from "../../shared/format";
 import type { ProcessRef, ProcessStateFlag } from "../../shared/process-monitor";
-import { classifyPosixStateFlag, stopPosixProcess } from "./darwin";
+import { classifyPosixStateFlag, stopPosixProcess } from "./posix";
 import { summarizeCommandLine } from "./paths";
 import type {
   ObservedProcess,
@@ -190,6 +190,7 @@ export function createLinuxInspector(): ProcessInspector {
   const myUid = typeof process.getuid === "function" ? process.getuid() : null;
   let sysConfigPromise: Promise<{ clockTicks: number; pageSize: number }> | null = null;
   let ownCgroupPromise: Promise<string | null> | null = null;
+  let bootTimePromise: Promise<number | null> | null = null;
 
   function getSysConfig() {
     if (!sysConfigPromise) sysConfigPromise = readSystemConfig();
@@ -201,6 +202,13 @@ export function createLinuxInspector(): ProcessInspector {
       ownCgroupPromise = readFile("/proc/self/cgroup", "utf8").catch(() => null);
     }
     return ownCgroupPromise;
+  }
+
+  function getBootTimeSeconds() {
+    if (!bootTimePromise) {
+      bootTimePromise = readBootTimeSeconds();
+    }
+    return bootTimePromise;
   }
 
   return {
@@ -219,7 +227,7 @@ export function createLinuxInspector(): ProcessInspector {
     async listProcesses(nowMs: number): Promise<ObservedProcess[]> {
       const [{ clockTicks, pageSize }, bootTimeSec, ownCgroup, entries] = await Promise.all([
         getSysConfig(),
-        readBootTimeSeconds(),
+        getBootTimeSeconds(),
         getOwnCgroup(),
         readdir("/proc"),
       ]);
@@ -336,7 +344,7 @@ export function createLinuxInspector(): ProcessInspector {
                     target.startsWith("/") &&
                     !target.startsWith("/dev/")
                   ) {
-                    const info = await stat(target);
+                    const info = await stat(`/proc/${ref.pid}/fd/${fd}`);
                     if (info.isFile() && info.mtimeMs > newestMtime) {
                       newestMtime = info.mtimeMs;
                     }
@@ -351,7 +359,7 @@ export function createLinuxInspector(): ProcessInspector {
           }
 
           map.set(ref.pid, {
-            listeningPorts: [...ports].sort(),
+            listeningPorts: collectUniquePorts(ports),
             lastOutputAgoSeconds:
               newestMtime > 0 ? Math.max(0, Math.floor((nowMs - newestMtime) / 1000)) : null,
           });

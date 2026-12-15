@@ -1,8 +1,12 @@
 {
   "id": "hogwatcher",
   "name": "Hogwatcher",
-  "description": "Inspect CPU and memory usage by Paseo session and stop residual or idle background processes.",
-  "media": ["assets/screenshot-en.png"],
+  "description": "Track CPU and memory by Paseo session, and stop lingering or idle processes.",
+  "media": [
+    "assets/screenshot-en.png",
+    "assets/screenshot-sidebar-en.png",
+    "assets/screenshot-details-en.png"
+  ],
   "requirements": {
     "paseo": ">=0.20.2"
   }

@@ -1,5 +1,5 @@
 import type { AttributionSource } from "../../shared/process-monitor";
-import { isInsideDir, normalizeExecutableName } from "../platform/paths";
+import { isInsideDir, normalizeExecutableName, normalizePathForCompare } from "../platform/paths";
 import type { ObservedProcess } from "../platform/types";
 import { type CommandMatcher, matchesAnyPattern } from "./patterns";
 
@@ -24,10 +24,11 @@ export interface AttributedProcess {
   proc: ObservedProcess;
   agentId: string | null;
   workspaceId: string | null;
+  /** Set when cwd matches a directory shared by 2+ active workspaces in the same project. */
+  sharedProjectName?: string | null;
   attribution: AttributionSource;
   detached: boolean;
   isDirectAgentRoot: boolean;
-  exempt: boolean;
 }
 
 const IGNORED_SYSTEM_BASENAMES = new Set([
@@ -104,21 +105,60 @@ export function sameProcessIdentity(aStartedAtMs: number, bStartedAtMs: number):
   return Math.abs(aStartedAtMs - bStartedAtMs) <= 5000;
 }
 
+export type CwdWorkspaceMatch =
+  | { kind: "workspace"; workspace: WorkspaceMeta }
+  | { kind: "shared_project"; sharedWorkspaceId: string; projectName: string | null };
+
+export function isInsideWorkspaceDir(
+  cwd: string,
+  ws: Pick<WorkspaceMeta, "directory" | "realDirectory">,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!ws.directory) return false;
+  if (isInsideDir(cwd, ws.directory, platform)) return true;
+  return (
+    ws.realDirectory !== ws.directory && isInsideDir(cwd, ws.realDirectory, platform)
+  );
+}
+
 export function matchWorkspaceByCwd(
   cwd: string,
-  workspacesByDirDesc: readonly WorkspaceMeta[],
+  workspaces: readonly WorkspaceMeta[],
   platform: NodeJS.Platform = process.platform,
-): WorkspaceMeta | null {
-  for (const ws of workspacesByDirDesc) {
-    if (!ws.directory) continue;
-    if (
-      isInsideDir(cwd, ws.directory, platform) ||
-      (ws.realDirectory !== ws.directory && isInsideDir(cwd, ws.realDirectory, platform))
-    ) {
-      return ws;
+): CwdWorkspaceMatch | null {
+  let matchedDirKey: string | null = null;
+  let bestLen = -1;
+  const matchedWorkspaces: WorkspaceMeta[] = [];
+
+  for (const ws of workspaces) {
+    if (!isInsideWorkspaceDir(cwd, ws, platform)) continue;
+    const insideDir = isInsideDir(cwd, ws.directory, platform);
+
+    const matchedPath = insideDir ? ws.directory : ws.realDirectory;
+    const matchLen = normalizePathForCompare(matchedPath, platform).length;
+    const dirKey = normalizePathForCompare(ws.realDirectory || ws.directory, platform);
+    if (dirKey === matchedDirKey) {
+      // Collect every workspace sharing the deepest matched directory.
+      bestLen = Math.max(bestLen, matchLen);
+      matchedWorkspaces.push(ws);
+    } else if (matchLen > bestLen) {
+      bestLen = matchLen;
+      matchedDirKey = dirKey;
+      matchedWorkspaces.length = 0;
+      matchedWorkspaces.push(ws);
     }
   }
-  return null;
+
+  if (matchedWorkspaces.length === 0) return null;
+  if (matchedWorkspaces.length === 1) {
+    return { kind: "workspace", workspace: matchedWorkspaces[0]! };
+  }
+  const projectName = matchedWorkspaces.find((w) => w.projectName)?.projectName ?? null;
+  return {
+    kind: "shared_project",
+    sharedWorkspaceId: `shared:${projectName ?? matchedDirKey}`,
+    projectName,
+  };
 }
 
 export function attributeProcesses(params: {
@@ -127,23 +167,18 @@ export function attributeProcesses(params: {
   agents: ReadonlyMap<string, AgentMeta>;
   stickyByPid: Map<number, StickyAttributionRecord>;
   ignoreMatchers: readonly CommandMatcher[];
-  exemptMatchers: readonly CommandMatcher[];
   platform?: NodeJS.Platform;
 }): AttributedProcess[] {
   const {
     observed,
-    workspaces,
     agents,
     stickyByPid,
     ignoreMatchers,
-    exemptMatchers,
-    platform = process.platform,
   } = params;
 
   const procsByPid = new Map<number, ObservedProcess>();
   for (const p of observed) procsByPid.set(p.pid, p);
 
-  // Prune sticky records for exited or reused PIDs.
   for (const [pid, record] of stickyByPid) {
     const live = procsByPid.get(pid);
     if (!live || !sameProcessIdentity(live.startedAtMs, record.startedAtMs)) {
@@ -152,9 +187,6 @@ export function attributeProcesses(params: {
   }
 
   const excluded = getExcludedPids(procsByPid);
-  const workspacesByDirDesc = [...workspaces.values()]
-    .filter((ws) => !ws.archived && ws.directory.length > 0)
-    .sort((a, b) => b.directory.length - a.directory.length);
 
   const preliminary: Array<{
     proc: ObservedProcess;
@@ -175,7 +207,7 @@ export function attributeProcesses(params: {
     let workspaceId = proc.paseoEnv?.workspaceId ?? null;
     let attribution: AttributionSource | null = agentId || workspaceId ? "env" : null;
 
-    // 2. Sticky attribution survives parent death and hidden environments.
+    // Sticky attribution survives parent death and hidden environments.
     if (!attribution) {
       const sticky = stickyByPid.get(proc.pid);
       if (sticky && sameProcessIdentity(proc.startedAtMs, sticky.startedAtMs)) {
@@ -185,7 +217,7 @@ export function attributeProcesses(params: {
       }
     }
 
-    // 3. Walk up parent tree for env-scrubbed children (`env -i`).
+    // Walk up parent tree for env-scrubbed children (`env -i`).
     if (!attribution) {
       let cursorPid = proc.ppid;
       for (let depth = 0; depth < 24 && cursorPid > 1; depth += 1) {
@@ -210,15 +242,6 @@ export function attributeProcesses(params: {
       }
     }
 
-    // 4. Workspace folder fallback (display-only; never bulk-stopped; skip OS-managed services).
-    if (!attribution && proc.cwd && !proc.osManagedService) {
-      const matchedWs = matchWorkspaceByCwd(proc.cwd, workspacesByDirDesc, platform);
-      if (matchedWs) {
-        workspaceId = matchedWs.id;
-        attribution = "cwd";
-      }
-    }
-
     if (!attribution) continue;
 
     if (!workspaceId && agentId) {
@@ -235,7 +258,12 @@ export function attributeProcesses(params: {
       });
     }
 
-    preliminary.push({ proc, agentId, workspaceId, attribution });
+    preliminary.push({
+      proc,
+      agentId,
+      workspaceId,
+      attribution,
+    });
   }
 
   const agentByPid = new Map<number, string>();
@@ -247,16 +275,10 @@ export function attributeProcesses(params: {
     const parentSameAgent =
       item.agentId !== null && agentByPid.get(item.proc.ppid) === item.agentId;
     const isDirectAgentRoot = item.agentId !== null && !parentSameAgent;
-    const exempt = matchesAnyPattern(
-      exemptMatchers,
-      item.proc.commandLine,
-      item.proc.displayCommand,
-    );
     return {
       ...item,
       detached: item.proc.orphaned,
       isDirectAgentRoot,
-      exempt,
     };
   });
 }

@@ -1,5 +1,7 @@
+import { type SortMode, compareByMetric, roundCpu } from "../format";
 import type {
   AgentProcessGroup,
+  ProcessItem,
   ProcessSnapshot,
   WorkspaceProcessGroup,
 } from "./index";
@@ -11,7 +13,7 @@ export type ProcessScope =
   | { kind: "session"; sessionId: string; workspaceId: string | null };
 
 export interface ScopeDisplayLabel {
-  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "Folder" | "Filter";
+  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "FolderOpen" | "Filter";
   primary: string;
   secondary: string | null;
 }
@@ -32,24 +34,189 @@ export interface ScopeOptionItem {
   key: string;
   scope: ProcessScope;
   indent: 0 | 1 | 2;
-  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "Folder" | "Filter" | "AlertTriangle";
+  icon: "Layers" | "FolderGit2" | "Bot" | "Terminal" | "FolderOpen" | "Filter" | "AlertTriangle";
   label: string;
   rssKb: number;
   isLingering?: boolean;
 }
 
-function roundCpu(value: number): number {
-  return Math.round(value * 10) / 10;
+export interface ProjectWorkspaceGroup {
+  key: string;
+  projectName: string | null;
+  workspaces: WorkspaceProcessGroup[];
+  rssKb: number;
+  cpuPercent: number;
 }
 
-function matchesSession(group: AgentProcessGroup, sessionId: string): boolean {
+export function matchesSession(group: AgentProcessGroup, sessionId: string): boolean {
   return group.id === sessionId || group.agentId === sessionId;
 }
 
-function tabScopeIcon(kind: AgentProcessGroup["kind"]): "Bot" | "Terminal" | "Folder" {
+function isSubsequence(needle: string, haystack: string): boolean {
+  if (needle.length === 0) return true;
+  let ni = 0;
+  for (let hi = 0; hi < haystack.length && ni < needle.length; hi += 1) {
+    if (haystack.charCodeAt(hi) === needle.charCodeAt(ni)) {
+      ni += 1;
+    }
+  }
+  return ni === needle.length;
+}
+
+export function filterScopeOptions(
+  options: readonly ScopeOptionItem[],
+  query: string,
+): ScopeOptionItem[] {
+  const tokens = query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+  if (tokens.length === 0) return [...options];
+
+  let currentProject = "";
+  let currentWorkspace = "";
+  const matched: ScopeOptionItem[] = [];
+
+  for (const option of options) {
+    if (option.indent === 0) {
+      currentProject = option.scope.kind === "project" ? option.label : "";
+      currentWorkspace = "";
+    } else if (option.indent === 1) {
+      currentWorkspace = option.label;
+    }
+
+    const searchable = [
+      option.indent > 0 ? currentProject : "",
+      option.indent > 1 ? currentWorkspace : "",
+      option.label,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+    if (tokens.every((token) => isSubsequence(token, searchable))) {
+      matched.push(option);
+    }
+  }
+
+  return matched;
+}
+
+export function sessionMaxElapsedSeconds(session: AgentProcessGroup): number {
+  let max = 0;
+  for (const proc of session.processes) {
+    if (proc.elapsedSeconds > max) max = proc.elapsedSeconds;
+  }
+  return max;
+}
+
+export function workspaceMaxElapsedSeconds(ws: WorkspaceProcessGroup): number {
+  let max = 0;
+  for (const tab of ws.tabs) {
+    const tabMax = sessionMaxElapsedSeconds(tab);
+    if (tabMax > max) max = tabMax;
+  }
+  return max;
+}
+
+export function sortAgentGroups(
+  groups: readonly AgentProcessGroup[],
+  sortMode: SortMode,
+): AgentProcessGroup[] {
+  const cmp = compareByMetric(sortMode);
+  return [...groups]
+    .map((session) => ({ ...session, processes: [...session.processes].sort(cmp) }))
+    .sort((a, b) =>
+      cmp(
+        { rssKb: a.rssKb, cpuPercent: a.cpuPercent, elapsedSeconds: sessionMaxElapsedSeconds(a) },
+        { rssKb: b.rssKb, cpuPercent: b.cpuPercent, elapsedSeconds: sessionMaxElapsedSeconds(b) },
+      ),
+    );
+}
+
+export function collectBulkResidualProcesses(
+  sessions: readonly AgentProcessGroup[],
+): ProcessItem[] {
+  const list: ProcessItem[] = [];
+  for (const session of sessions) {
+    if (session.unknown) continue;
+    for (const proc of session.processes) {
+      if (proc.bulkStoppable) list.push(proc);
+    }
+  }
+  return list;
+}
+
+export function collectBulkIdleProcesses(
+  workspaces: readonly WorkspaceProcessGroup[],
+): ProcessItem[] {
+  const list: ProcessItem[] = [];
+  for (const ws of workspaces) {
+    for (const tab of ws.tabs) {
+      for (const proc of tab.processes) {
+        if (proc.stale && proc.bulkStoppable) list.push(proc);
+      }
+    }
+  }
+  return list;
+}
+
+export function tabKindIcon(kind: AgentProcessGroup["kind"]): "Bot" | "Terminal" | "FolderOpen" {
   if (kind === "agent") return "Bot";
   if (kind === "terminal") return "Terminal";
-  return "Folder";
+  return "FolderOpen";
+}
+
+export function groupWorkspacesByProject(
+  workspaces: readonly WorkspaceProcessGroup[],
+  sortMode: SortMode = "memory",
+): ProjectWorkspaceGroup[] {
+  const cmp = compareByMetric(sortMode);
+  const byProject = new Map<string, ProjectWorkspaceGroup>();
+  for (const ws of workspaces) {
+    const key = ws.projectName ?? `__standalone__:${ws.workspaceId}`;
+    let group = byProject.get(key);
+    if (!group) {
+      group = {
+        key,
+        projectName: ws.projectName,
+        workspaces: [],
+        rssKb: 0,
+        cpuPercent: 0,
+      };
+      byProject.set(key, group);
+    }
+    group.workspaces.push(ws);
+    group.rssKb += ws.rssKb;
+    group.cpuPercent = roundCpu(group.cpuPercent + ws.cpuPercent);
+  }
+
+  const projectMaxElapsed = (g: ProjectWorkspaceGroup) => {
+    let max = 0;
+    for (const ws of g.workspaces) {
+      const m = workspaceMaxElapsedSeconds(ws);
+      if (m > max) max = m;
+    }
+    return max;
+  };
+
+  return [...byProject.values()]
+    .map((group) => ({
+      ...group,
+      workspaces: [...group.workspaces].sort((a, b) =>
+        cmp(
+          { rssKb: a.rssKb, cpuPercent: a.cpuPercent, elapsedSeconds: workspaceMaxElapsedSeconds(a) },
+          { rssKb: b.rssKb, cpuPercent: b.cpuPercent, elapsedSeconds: workspaceMaxElapsedSeconds(b) },
+        ),
+      ),
+    }))
+    .sort((a, b) =>
+      cmp(
+        { rssKb: a.rssKb, cpuPercent: a.cpuPercent, elapsedSeconds: projectMaxElapsed(a) },
+        { rssKb: b.rssKb, cpuPercent: b.cpuPercent, elapsedSeconds: projectMaxElapsed(b) },
+      ),
+    );
 }
 
 export function isSameScope(a: ProcessScope, b: ProcessScope): boolean {
@@ -133,13 +300,13 @@ export function filterSnapshotByScope(
     const lingeringHit = lingeringSessions[0] ?? unknownSessions[0] ?? null;
     if (matchedTab && matchedWs) {
       label = {
-        icon: tabScopeIcon(matchedTab.kind),
+        icon: tabKindIcon(matchedTab.kind),
         primary: matchedTab.title,
         secondary: [matchedWs.projectName, matchedWs.workspaceName].filter(Boolean).join(" / "),
       };
     } else if (lingeringHit) {
       label = {
-        icon: tabScopeIcon(lingeringHit.kind),
+        icon: tabKindIcon(lingeringHit.kind),
         primary: lingeringHit.title,
         secondary: lingeringHit.subtitle,
       };
@@ -201,19 +368,7 @@ export function buildScopeOptions(data: ProcessSnapshot): ScopeOptionItem[] {
     },
   ];
 
-  const byProject = new Map<string, { projectName: string | null; workspaces: WorkspaceProcessGroup[]; rssKb: number }>();
-  for (const ws of data.activeWorkspaces) {
-    const key = ws.projectName ?? `__standalone__:${ws.workspaceId}`;
-    let group = byProject.get(key);
-    if (!group) {
-      group = { projectName: ws.projectName, workspaces: [], rssKb: 0 };
-      byProject.set(key, group);
-    }
-    group.workspaces.push(ws);
-    group.rssKb += ws.rssKb;
-  }
-
-  const sortedProjects = [...byProject.values()].sort((a, b) => b.rssKb - a.rssKb);
+  const sortedProjects = groupWorkspacesByProject(data.activeWorkspaces, "memory");
   for (const proj of sortedProjects) {
     const baseIndent: 0 | 1 = proj.projectName ? 1 : 0;
     if (proj.projectName) {
@@ -227,8 +382,7 @@ export function buildScopeOptions(data: ProcessSnapshot): ScopeOptionItem[] {
       });
     }
 
-    const sortedWs = [...proj.workspaces].sort((a, b) => b.rssKb - a.rssKb);
-    for (const ws of sortedWs) {
+    for (const ws of proj.workspaces) {
       items.push({
         key: `ws:${ws.workspaceId}`,
         scope: { kind: "workspace", workspaceId: ws.workspaceId },
@@ -239,13 +393,13 @@ export function buildScopeOptions(data: ProcessSnapshot): ScopeOptionItem[] {
       });
 
       if (ws.tabs.length > 1) {
-        const sortedTabs = [...ws.tabs].sort((a, b) => b.rssKb - a.rssKb);
+        const sortedTabs = [...ws.tabs].sort(compareByMetric("memory"));
         for (const tab of sortedTabs) {
           items.push({
             key: `session:${ws.workspaceId}:${tab.id}`,
             scope: { kind: "session", sessionId: tab.id, workspaceId: ws.workspaceId },
             indent: (baseIndent === 1 ? 2 : 1) as 1 | 2,
-            icon: tabScopeIcon(tab.kind),
+            icon: tabKindIcon(tab.kind),
             label: tab.title,
             rssKb: tab.rssKb,
           });
