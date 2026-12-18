@@ -41,7 +41,76 @@ const INTERACTIVE_SHELL_FLAGS = new Set([
 ]);
 
 const MANAGED_TOOL_SERVER_RE =
-  /(?:\bmcp\b|@modelcontextprotocol\/|\.claude\/plugins\/|\b(?:language-server|lsp-server|tsserver|typescript-language-server|pyright-langserver|basedpyright-langserver|rust-analyzer|gopls|clangd|lua-language-server|svelte-language-server|vtsls)\b|\besbuild\b[^\n]*--service\b)/i;
+  /(?:\bmcp\b|@modelcontextprotocol\/|\.claude\/plugins\/|\bgit\b[^\n]*\bfsmonitor--daemon\b|\b(?:language-server|lsp-server|tsserver|typescript-language-server|pyright-langserver|basedpyright-langserver|rust-analyzer|gopls|clangd|lua-language-server|svelte-language-server|vtsls)\b|\besbuild\b[^\n]*--service\b)/i;
+
+const DIRECT_TEST_RUNNER_BASENAMES = new Set([
+  "vitest",
+  "jest",
+  "mocha",
+  "pytest",
+  "py.test",
+  "rspec",
+  "ava",
+  "tap",
+  "phpunit",
+]);
+
+const SUBCOMMAND_TEST_RUNNERS = new Set([
+  "bun",
+  "deno",
+  "cargo",
+  "go",
+  "dotnet",
+  "pnpm",
+  "npm",
+  "yarn",
+  "playwright",
+]);
+
+const NODE_RUNTIME_BASENAMES = new Set(["node", "nodejs", "tsx", "ts-node"]);
+
+/**
+ * True when a command is a test runner (e.g. `node --test`, `vitest`, `pytest`, `cargo test`).
+ * Test runners and temporary servers they spawn should still be flagged if they hang idle.
+ */
+export function isTestRunnerCommand(executable: string, commandLine: string): boolean {
+  const base = normalizeExecutableName(executable);
+  if (DIRECT_TEST_RUNNER_BASENAMES.has(base)) return true;
+
+  const tokens = tokenizeCommandLine(commandLine);
+  if (tokens.length <= 1) return false;
+
+  if (SUBCOMMAND_TEST_RUNNERS.has(base)) {
+    for (let i = 1; i < Math.min(tokens.length, 6); i += 1) {
+      const tok = tokens[i]!.toLowerCase();
+      if (tok === "test") return true;
+      if (!tok.startsWith("-")) break;
+    }
+    return false;
+  }
+
+  if (NODE_RUNTIME_BASENAMES.has(base)) {
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (
+        tok === "--test" ||
+        tok.startsWith("--test-")
+      ) {
+        return true;
+      }
+      if (!tok.startsWith("-")) {
+        const targetBase = normalizeExecutableName(tok);
+        if (DIRECT_TEST_RUNNER_BASENAMES.has(targetBase)) return true;
+        if (targetBase === "playwright" && tokens.slice(i + 1, i + 4).some((t) => t.toLowerCase() === "test")) {
+          return true;
+        }
+        break;
+      }
+    }
+  }
+
+  return false;
+}
 
 /**
  * True for interactive prompt shells (`-zsh`, `/bin/zsh`, `bash -l`) that legitimately
@@ -103,6 +172,7 @@ export class ProcessActivityTracker {
     exempt: boolean;
     listeningPorts: readonly string[];
     hasListeningDescendant?: boolean;
+    inTestRunnerSubtree?: boolean;
     lastOutputAgoSeconds: number | null;
     staleIdleMinutes: number;
   }): StaleEvaluation {
@@ -114,6 +184,7 @@ export class ProcessActivityTracker {
       exempt,
       listeningPorts,
       hasListeningDescendant = false,
+      inTestRunnerSubtree = false,
       lastOutputAgoSeconds,
       staleIdleMinutes,
     } = params;
@@ -186,7 +257,8 @@ export class ProcessActivityTracker {
     }
 
     // Active TCP listeners (dev servers, local proxies) and their parent wrappers naturally sit quiet.
-    if (listeningPorts.length > 0 || hasListeningDescendant) {
+    // Exception: test runners (and temporary servers they spawn) should still be flagged if they hang idle.
+    if (!inTestRunnerSubtree && (listeningPorts.length > 0 || hasListeningDescendant)) {
       return { cpuPercent, stale: false, staleLabel: null };
     }
 

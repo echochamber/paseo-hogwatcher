@@ -20,7 +20,7 @@ import {
   attributeProcesses,
   sameProcessIdentity,
 } from "./attribution";
-import { ProcessActivityTracker } from "./idle";
+import { isTestRunnerCommand, ProcessActivityTracker } from "./idle";
 import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 
 export interface ProcessLookupEntry {
@@ -409,17 +409,38 @@ export class SnapshotService {
 
     // Mark parent wrappers of active TCP listeners so wrappers (e.g. fnm/pnpm/tsx) are not flagged idle,
     // and collect inherited descendant listening ports so `port:<n>` rules cover `--watch` / supervisor parents.
-    const ppidByPid = new Map<number, number>();
-    for (const p of observed) ppidByPid.set(p.pid, p.ppid);
+    const observedByPid = new Map<number, (typeof observed)[number]>();
+    for (const p of observed) observedByPid.set(p.pid, p);
     const directAgentRootPids = new Set<number>();
     for (const item of attributed) {
       if (item.isDirectAgentRoot) directAgentRootPids.add(item.proc.pid);
+    }
+    const testRunnerPids = new Set<number>();
+    for (const p of observed) {
+      if (!directAgentRootPids.has(p.pid) && isTestRunnerCommand(p.executable, p.commandLine)) {
+        testRunnerPids.add(p.pid);
+      }
+    }
+    const inTestRunnerSubtree = new Set<number>();
+    for (const item of attributed) {
+      if (item.isDirectAgentRoot) continue;
+      let cursor = item.proc.pid;
+      for (let depth = 0; depth < 16 && cursor > 1; depth += 1) {
+        if (directAgentRootPids.has(cursor)) break;
+        if (testRunnerPids.has(cursor)) {
+          inTestRunnerSubtree.add(item.proc.pid);
+          break;
+        }
+        const next = observedByPid.get(cursor)?.ppid ?? 0;
+        if (next === cursor) break;
+        cursor = next;
+      }
     }
     const pidsWithListeningDescendant = new Set<number>();
     const inheritedPortsByPid = new Map<number, Set<string>>();
     for (const [pid, details] of extraDetailsByPid) {
       if (details.listeningPorts.length === 0) continue;
-      let cursor = ppidByPid.get(pid) ?? 0;
+      let cursor = observedByPid.get(pid)?.ppid ?? 0;
       for (let depth = 0; depth < 16 && cursor > 1; depth += 1) {
         if (directAgentRootPids.has(cursor)) break;
         pidsWithListeningDescendant.add(cursor);
@@ -429,7 +450,7 @@ export class SnapshotService {
           inheritedPortsByPid.set(cursor, portSet);
         }
         for (const port of details.listeningPorts) portSet.add(port);
-        const next = ppidByPid.get(cursor) ?? 0;
+        const next = observedByPid.get(cursor)?.ppid ?? 0;
         if (next === cursor) break;
         cursor = next;
       }
@@ -537,6 +558,7 @@ export class SnapshotService {
         exempt: isExempt,
         listeningPorts,
         hasListeningDescendant: pidsWithListeningDescendant.has(item.proc.pid),
+        inTestRunnerSubtree: inTestRunnerSubtree.has(item.proc.pid),
         lastOutputAgoSeconds,
         staleIdleMinutes: currentSettings.staleIdleMinutes,
       });

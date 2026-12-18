@@ -7,8 +7,13 @@ import {
   matchWorkspaceByCwd,
   type StickyAttributionRecord,
 } from "./attribution";
-import { createHogwatcherAgentTool } from "./agent-tool";
-import { isInteractiveShell, isManagedToolServer, ProcessActivityTracker } from "./idle";
+import { createHogwatcherAgentTool, scoreReapCandidate } from "./agent-tool";
+import {
+  isInteractiveShell,
+  isManagedToolServer,
+  isTestRunnerCommand,
+  ProcessActivityTracker,
+} from "./idle";
 import { spawnInvestigatorAgent } from "./investigate";
 import { compileCommandPatterns, findMatchingPattern, matchesAnyPattern } from "./patterns";
 import { SnapshotService, type SnapshotBundle } from "./snapshot";
@@ -1695,5 +1700,316 @@ describe("review regressions", () => {
     };
     assert.equal(allContent.matchedCount, 1);
     assert.equal(allContent.processes[0]!.pid, 3333);
+  });
+
+  it("identifies test runners without false-matching servers in test-named folders and flags hung test servers", async () => {
+    assert.equal(isTestRunnerCommand("node", "node --test --test-timeout=15000 cli.slow.test.mjs"), true);
+    assert.equal(isTestRunnerCommand("node", "node --test-concurrency=0 cli.slow.test.mjs"), true);
+    assert.equal(isTestRunnerCommand("vitest", "vitest run"), true);
+    assert.equal(isTestRunnerCommand("cargo", "cargo test --workspace"), true);
+    assert.equal(isTestRunnerCommand("pnpm", "pnpm test"), true);
+    assert.equal(
+      isTestRunnerCommand("node", "node /Users/dev/conflux-core-tests-baseline/server/cli.mjs serve"),
+      false,
+    );
+    assert.equal(isTestRunnerCommand("node", "node vite dev --port 5183"), false);
+
+    const agentRoot = makeProc({
+      pid: 19846,
+      ppid: 1,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+      executable: "antigravity",
+      commandLine: "/opt/homebrew/bin/antigravity acp",
+      displayCommand: "antigravity acp",
+      elapsedSeconds: 18_000,
+      cpuTimeMs: 5000,
+    });
+    const testRunner = makeProc({
+      pid: 89943,
+      ppid: 19846,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+      executable: "node",
+      commandLine: "node --test --test-timeout=15000 cli.slow.test.mjs",
+      displayCommand: "node --test --test-timeout=15000",
+      elapsedSeconds: 14_000,
+      cpuTimeMs: 200,
+    });
+    const testServer = makeProc({
+      pid: 89987,
+      ppid: 89943,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+      executable: "node",
+      commandLine: "node /Users/dev/conflux-core-pool-1/server/cli.mjs serve",
+      displayCommand: "node conflux-core-pool-1/server/cli.mjs",
+      elapsedSeconds: 14_000,
+      cpuTimeMs: 100,
+    });
+    const normalDevServer = makeProc({
+      pid: 55993,
+      ppid: 19846,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+      executable: "node",
+      commandLine: "node vite dev --port 5183",
+      displayCommand: "node vite dev --port 5183",
+      elapsedSeconds: 14_000,
+      cpuTimeMs: 100,
+    });
+
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        return [agentRoot, testRunner, testServer, normalDevServer];
+      },
+      async inspectDetails() {
+        return new Map([
+          [19846, { listeningPorts: [":54419", ":54420"], lastOutputAgoSeconds: null }],
+          [89987, { listeningPorts: [":51583"], lastOutputAgoSeconds: null }],
+          [55993, { listeningPorts: [":5183"], lastOutputAgoSeconds: null }],
+        ]);
+      },
+      async stopProcess() {
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_1",
+                name: "Fix baseline",
+                projectDisplayName: "conflux-core",
+                workspaceDirectory: "/tmp/conflux",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+      agents: {
+        async list() {
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "agt_1",
+                  workspaceId: "wks_1",
+                  title: "Fix nightly failures",
+                  status: "running",
+                  archivedAt: null,
+                },
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    } as never;
+
+    const service = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "",
+      allowStalePatterns: "",
+      staleIdleMinutes: 60,
+    }));
+    const snap = await service.getSnapshot(fakePaseo, true);
+    assert.equal(snap.processByPid.get(89943)?.item.stale, true);
+    assert.equal(snap.processByPid.get(89987)?.item.stale, true);
+    assert.equal(snap.processByPid.get(55993)?.item.stale, false);
+    assert.equal(snap.processByPid.get(19846)?.item.stale, false);
+  });
+
+  it("propagates detached down orphaned subtrees and exempts git fsmonitor--daemon", () => {
+    assert.equal(isManagedToolServer("git -c core.fsmonitor= fsmonitor--daemon run"), true);
+    assert.equal(
+      isManagedToolServer("/bin/sh -c exec 3<&0; git fsmonitor--daemon run"),
+      true,
+    );
+
+    const orphanedParent = makeProc({
+      pid: 55971,
+      ppid: 1,
+      orphaned: true,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+      commandLine: "node pnpm exec vite dev",
+    });
+    const detachedChild = makeProc({
+      pid: 55993,
+      ppid: 55971,
+      orphaned: false,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+      commandLine: "node vite.js dev --port 5183",
+    });
+    const attributed = attributeProcesses({
+      observed: [orphanedParent, detachedChild],
+      workspaces: new Map(),
+      agents: new Map(),
+      stickyByPid: new Map(),
+      ignoreMatchers: [],
+      platform: "darwin",
+    });
+    assert.equal(attributed.find((a) => a.proc.pid === 55971)?.detached, true);
+    assert.equal(attributed.find((a) => a.proc.pid === 55993)?.detached, true);
+  });
+
+  it("splits agent runtimes from child processes, hides agent IPC ports, collapses wrappers, and ranks idle leftovers above active services", async () => {
+    const activeServiceScore = scoreReapCandidate(
+      {
+        stateFlag: null,
+        stale: false,
+        staleLabel: null,
+        detached: true,
+        listeningPorts: [":4317"],
+        rssKb: 250 * 1024,
+        cpuPercent: 6.3,
+        isDirectAgentRoot: false,
+      },
+      true,
+    );
+    const idleLeftoverScore = scoreReapCandidate(
+      {
+        stateFlag: null,
+        stale: false,
+        staleLabel: null,
+        detached: true,
+        listeningPorts: [":8766"],
+        rssKb: 6 * 1024,
+        cpuPercent: 0,
+        isDirectAgentRoot: false,
+      },
+      true,
+    );
+    assert.ok(idleLeftoverScore.score > activeServiceScore.score);
+    assert.ok(activeServiceScore.reasons.includes("ended session (active CPU)"));
+    assert.ok(idleLeftoverScore.reasons.includes("ended session"));
+
+    const agentRoot = makeProc({
+      pid: 1000,
+      ppid: 1,
+      paseoEnv: { agentId: "agt_1", workspaceId: "wks_1" },
+      executable: "antigravity",
+      commandLine: "/opt/homebrew/bin/antigravity acp",
+      displayCommand: "antigravity acp",
+      rssKb: 200 * 1024,
+    });
+    const shWrapper = makeProc({
+      pid: 2000,
+      ppid: 1000,
+      paseoEnv: null,
+      executable: "/bin/sh",
+      commandLine: "/bin/sh -c exec 3<&0; git fsmonitor--daemon run",
+      displayCommand: "sh -c exec",
+      rssKb: 1024,
+    });
+    const gitDaemon = makeProc({
+      pid: 2001,
+      ppid: 2000,
+      paseoEnv: null,
+      executable: "git",
+      commandLine: "/usr/bin/git -c protocol.ext.allow=never fsmonitor--daemon run",
+      displayCommand: "git -c protocol.ext.allow=never",
+      rssKb: 5 * 1024,
+    });
+
+    const inspector: ProcessInspector = {
+      capabilities: {
+        platform: "darwin",
+        supported: true,
+        unsupportedReason: null,
+        env: true,
+        cwd: true,
+        state: true,
+        ports: true,
+        outputAge: true,
+        gracefulStop: true,
+      },
+      async listProcesses() {
+        return [agentRoot, shWrapper, gitDaemon];
+      },
+      async inspectDetails() {
+        return new Map([
+          [1000, { listeningPorts: [":63799", ":63800"], lastOutputAgoSeconds: null }],
+        ]);
+      },
+      async stopProcess() {
+        return { outcome: "stopped" };
+      },
+      async dispose() {},
+    };
+    const fakePaseo = {
+      workspaces: {
+        async list() {
+          return {
+            entries: [
+              {
+                id: "wks_1",
+                name: "App",
+                projectDisplayName: "acme",
+                workspaceDirectory: "/tmp/app",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+      agents: {
+        async list() {
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "agt_1",
+                  workspaceId: "wks_1",
+                  title: "Work",
+                  status: "running",
+                  archivedAt: null,
+                },
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      },
+    } as never;
+
+    const snapshots = new SnapshotService(inspector, async () => ({
+      ignorePatterns: "",
+      allowStalePatterns: "",
+      staleIdleMinutes: 60,
+    }));
+    const tool = createHogwatcherAgentTool(snapshots);
+    const res = await tool.execute(
+      { view: "all", sortBy: "reap_score", limit: 25 },
+      { agent: { id: "agt_1", workspaceId: "wks_1" } as never, paseo: fakePaseo, signal: new AbortController().signal },
+    );
+    const content = res.structuredContent as {
+      totals: { childProcessCount: number; agentRuntimeCount: number };
+      matchedCount: number;
+      processes: Array<{ pid: number; command: string; listeningPorts: string[]; reasons: string[]; processCount: number }>;
+    };
+    assert.equal(content.totals.agentRuntimeCount, 1);
+    assert.equal(content.totals.childProcessCount, 2);
+    // 3 raw PIDs collapsed into 2 units: antigravity acp + collapsed git fsmonitor--daemon unit.
+    assert.equal(content.matchedCount, 2);
+    const agentRow = content.processes.find((p) => p.pid === 1000)!;
+    assert.deepEqual(agentRow.listeningPorts, []);
+    assert.equal(agentRow.reasons.some((r) => r.includes("listening")), false);
+    const gitUnit = content.processes.find((p) => p.pid === 2000)!;
+    assert.equal(gitUnit.processCount, 2);
+    assert.match(gitUnit.command, /git fsmonitor--daemon.*via 1 shell wrapper/);
+    assert.match(res.text ?? "", /2 child \/ .*1 agent runtimes/);
   });
 });
