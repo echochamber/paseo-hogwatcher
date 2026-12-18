@@ -2,16 +2,26 @@ import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import { formatMemory } from "../../shared/format";
 import type { AttributionSource, ProcessItem } from "../../shared/process-monitor";
+import { groupProcessUnits, summarizeProcessUnit } from "../../shared/process-monitor/units";
 import type { SnapshotService } from "./snapshot";
+
+const ACTIVE_LINGERING_CPU_THRESHOLD = 1.0;
+
+function isLiveAgentRuntime(proc: ProcessItem, lingering: boolean): boolean {
+  return !lingering && !proc.detached && Boolean(proc.isDirectAgentRoot);
+}
 
 interface ProcessSummaryRow {
   pid: number;
   ppid: number;
+  processCount: number;
+  childPids?: number[];
   command: string;
   rssMb: number;
   cpuPercent: number;
   elapsed: string;
   state: string;
+  isDirectAgentRoot: boolean;
   lingering: boolean;
   stale: boolean;
   staleLabel: string | null;
@@ -26,15 +36,30 @@ interface ProcessSummaryRow {
 }
 
 export function scoreReapCandidate(
-  proc: ProcessItem,
+  proc: Pick<
+    ProcessItem,
+    | "stateFlag"
+    | "stale"
+    | "staleLabel"
+    | "detached"
+    | "listeningPorts"
+    | "rssKb"
+    | "cpuPercent"
+    | "isDirectAgentRoot"
+  >,
   lingering: boolean,
 ): { score: number; reasons: string[] } {
   let score = 0;
   const reasons: string[] = [];
 
   if (lingering) {
-    score += 100;
-    reasons.push("ended session");
+    if (proc.cpuPercent >= ACTIVE_LINGERING_CPU_THRESHOLD) {
+      score += 70;
+      reasons.push("ended session (active CPU)");
+    } else {
+      score += 100;
+      reasons.push("ended session");
+    }
   }
   if (proc.stateFlag === "zombie") {
     score += 90;
@@ -53,7 +78,7 @@ export function scoreReapCandidate(
     score += 10;
     reasons.push("detached");
   }
-  if (proc.listeningPorts.length > 0) {
+  if (!proc.isDirectAgentRoot && proc.listeningPorts.length > 0) {
     reasons.push(`listening ${proc.listeningPorts.join(",")}`);
   }
   score += Math.min(40, Math.round(proc.rssKb / (100 * 1024)));
@@ -86,9 +111,35 @@ export function createHogwatcherAgentTool(snapshots: SnapshotService): AgentTool
         };
       }
 
-      const summaryLine = `Totals: ${data.totalProcessCount} processes, ${formatMemory(data.totalRssKb)}, ${data.totalCpuPercent}% CPU (${data.lingeringProcessCount} residual / ${formatMemory(data.lingeringRssKb)}, ${data.staleProcessCount} idle/stuck).`;
+      let agentRuntimeCount = 0;
+      let agentRuntimeRssKb = 0;
+      const countGroupRuntimes = (processes: readonly ProcessItem[], lingering: boolean) => {
+        for (const p of processes) {
+          if (isLiveAgentRuntime(p, lingering)) {
+            agentRuntimeCount += 1;
+            agentRuntimeRssKb += p.rssKb;
+          }
+        }
+      };
+      for (const s of data.lingeringSessions) countGroupRuntimes(s.processes, true);
+      for (const s of data.unknownSessions) countGroupRuntimes(s.processes, false);
+      for (const ws of data.activeWorkspaces) {
+        for (const tab of ws.tabs) countGroupRuntimes(tab.processes, false);
+      }
+      const childProcessCount = Math.max(0, data.totalProcessCount - agentRuntimeCount);
+      const childRssKb = Math.max(0, data.totalRssKb - agentRuntimeRssKb);
+
+      const breakdown =
+        agentRuntimeCount > 0
+          ? ` (${childProcessCount} child / ${formatMemory(childRssKb)}, ${agentRuntimeCount} agent runtimes / ${formatMemory(agentRuntimeRssKb)})`
+          : "";
+      const summaryLine = `Totals: ${data.totalProcessCount} processes${breakdown}, ${formatMemory(data.totalRssKb)}, ${data.totalCpuPercent}% CPU (${data.lingeringProcessCount} residual / ${formatMemory(data.lingeringRssKb)}, ${data.staleProcessCount} idle/stuck).`;
       const totalsPayload = {
         processCount: data.totalProcessCount,
+        childProcessCount,
+        childRssKb,
+        agentRuntimeCount,
+        agentRuntimeRssKb,
         rssKb: data.totalRssKb,
         cpuPercent: data.totalCpuPercent,
         lingeringProcessCount: data.lingeringProcessCount,
@@ -135,22 +186,62 @@ export function createHogwatcherAgentTool(snapshots: SnapshotService): AgentTool
           sessionTitle: string;
         },
       ) => {
-        for (const proc of processes) {
-          const { score, reasons } = scoreReapCandidate(proc, meta.lingering);
+        const normalizedForUnits = processes.map((p) =>
+          p.isDirectAgentRoot && !isLiveAgentRuntime(p, meta.lingering)
+            ? { ...p, isDirectAgentRoot: false }
+            : p,
+        );
+        const units = groupProcessUnits(normalizedForUnits, "memory");
+        for (const unit of units) {
+          const root = unit.root;
+          const isDirectAgentRoot = isLiveAgentRuntime(root, meta.lingering);
+          const detached = unit.processes.some((p) => p.detached);
+          const listeningPorts = isDirectAgentRoot ? [] : unit.listeningPorts;
+          const unitStateFlag =
+            unit.processes.find((p) => p.stateFlag !== null)?.stateFlag ?? root.stateFlag;
+          const { score, reasons } = scoreReapCandidate(
+            {
+              stateFlag: unitStateFlag,
+              stale: unit.stale,
+              staleLabel: unit.staleLabel,
+              detached,
+              listeningPorts,
+              rssKb: unit.rssKb,
+              cpuPercent: unit.cpuPercent,
+              isDirectAgentRoot,
+            },
+            meta.lingering,
+          );
+
+          let commandLabel = root.command;
+          let childPids: number[] | undefined;
+          if (unit.processes.length > 1) {
+            const summary = summarizeProcessUnit(unit);
+            commandLabel = summary.subtitle
+              ? `${summary.title} (${summary.subtitle})`
+              : `${summary.title} (+${unit.processes.length - 1} child)`;
+            childPids = unit.processes
+              .filter((p) => p.pid !== root.pid)
+              .map((p) => p.pid);
+          }
+
           rows.push({
-            pid: proc.pid,
-            ppid: proc.ppid,
-            command: proc.command,
-            rssMb: Math.round(proc.rssKb / 1024),
-            cpuPercent: proc.cpuPercent,
-            elapsed: proc.elapsed,
-            state: proc.state,
+            pid: root.pid,
+            ppid: root.ppid,
+            processCount: unit.processes.length,
+            ...(childPids && childPids.length > 0 ? { childPids } : {}),
+            command: commandLabel,
+            rssMb: Math.round(unit.rssKb / 1024),
+            cpuPercent: unit.cpuPercent,
+            elapsed: root.elapsed,
+            state: root.state,
+            isDirectAgentRoot,
             lingering: meta.lingering,
-            stale: proc.stale,
-            staleLabel: proc.staleLabel,
-            listeningPorts: proc.listeningPorts,
-            attribution: proc.attribution,
-            detached: proc.detached,
+            stale: unit.stale,
+            staleLabel: unit.staleLabel,
+            listeningPorts,
+            attribution: root.attribution,
+            detached,
             workspaceName: meta.workspaceName,
             projectName: meta.projectName,
             sessionTitle: meta.sessionTitle,

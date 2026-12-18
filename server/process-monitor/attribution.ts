@@ -271,13 +271,47 @@ export function attributeProcesses(params: {
     if (item.agentId) agentByPid.set(item.proc.pid, item.agentId);
   }
 
+  const detachedCache = new Map<number, boolean>();
+  const isDetachedProcess = (pid: number): boolean => {
+    const cached = detachedCache.get(pid);
+    if (cached !== undefined) return cached;
+
+    const visited: number[] = [];
+    const seen = new Set<number>();
+    let cursor = pid;
+    let detached = false;
+    for (let depth = 0; depth < 24; depth += 1) {
+      if (excluded.has(cursor) || seen.has(cursor)) break;
+      const cachedCursor = detachedCache.get(cursor);
+      if (cachedCursor !== undefined) {
+        detached = cachedCursor;
+        break;
+      }
+      const entry = procsByPid.get(cursor);
+      if (!entry) break;
+      seen.add(cursor);
+      visited.push(cursor);
+      if (entry.orphaned) {
+        detached = true;
+        break;
+      }
+      if (entry.ppid <= 1 || entry.ppid === cursor) break;
+      cursor = entry.ppid;
+    }
+
+    for (const v of visited) {
+      detachedCache.set(v, detached);
+    }
+    return detached;
+  };
+
   return preliminary.map((item) => {
     const parentSameAgent =
       item.agentId !== null && agentByPid.get(item.proc.ppid) === item.agentId;
     const isDirectAgentRoot = item.agentId !== null && !parentSameAgent;
     return {
       ...item,
-      detached: item.proc.orphaned,
+      detached: isDetachedProcess(item.proc.pid),
       isDirectAgentRoot,
     };
   });
