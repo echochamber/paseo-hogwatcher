@@ -11,13 +11,15 @@ import {
 import {
   Icon,
   Modal,
+  type ModalProps,
   ScrollView,
   SidebarRow,
   TextInput,
   useToast,
   WorkspaceRowBadge,
+  type WorkspaceRowBadgeProps,
 } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentType, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
 import {
   formatCpu,
@@ -78,6 +80,14 @@ import {
   useProcessSnapshot,
   useWorkspaceBadgeSummary,
 } from "./use-snapshot";
+
+// Typed wrappers for Paseo Personal fork SDK extensions (D8 badge tooltip, D9 modal header slots).
+// Stock Paseo ignores unknown props safely.
+const ForkModal = Modal as typeof Modal &
+  ComponentType<ModalProps & { subtitle?: ReactNode; actions?: ReactNode }>;
+const ForkWorkspaceRowBadge = WorkspaceRowBadge as ComponentType<
+  WorkspaceRowBadgeProps & { tooltip?: string }
+>;
 
 export interface OpenModalOptions {
   scope?: ProcessScope;
@@ -1631,7 +1641,19 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
   return function ProcessMonitorFooterItem({ theme, layout }: PluginSidebarItemProps) {
     const [open, setOpen] = useState(false);
     const [openOptions, setOpenOptions] = useState<OpenModalOptions | undefined>(undefined);
+    const [headerRefreshing, setHeaderRefreshing] = useState(false);
     const { trailingText, hasLingering } = useFooterSnapshotSummary();
+    const forceRefresh = useForceRefreshProcessSnapshot();
+
+    const handleHeaderRefresh = useCallback(async () => {
+      if (headerRefreshing) return;
+      setHeaderRefreshing(true);
+      try {
+        await forceRefresh();
+      } finally {
+        setHeaderRefreshing(false);
+      }
+    }, [forceRefresh, headerRefreshing]);
 
     useEffect(() => {
       const show = (opts?: OpenModalOptions) => {
@@ -1691,9 +1713,52 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
           }
         />
 
-        <Modal
+        <ForkModal
           title="Hogwatcher Processes"
+          subtitle={trailingText || undefined}
           icon={<Icon name="Activity" size={18} color={colors.foreground} />}
+          actions={
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Refresh processes"
+                disabled={headerRefreshing}
+                onPress={() => void handleHeaderRefresh()}
+              >
+                {({ pressed }) => (
+                  <View
+                    style={{
+                      padding: 6,
+                      borderRadius: 6,
+                      opacity: headerRefreshing ? 0.4 : pressed ? 0.65 : 0.85,
+                    }}
+                  >
+                    <Icon name="RefreshCw" size={15} color={colors.foregroundMuted} />
+                  </View>
+                )}
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Hogwatcher settings"
+                onPress={() => {
+                  setOpen(false);
+                  client.openSettings("hogwatcher");
+                }}
+              >
+                {({ pressed }) => (
+                  <View
+                    style={{
+                      padding: 6,
+                      borderRadius: 6,
+                      opacity: pressed ? 0.65 : 0.85,
+                    }}
+                  >
+                    <Icon name="Settings" size={15} color={colors.foregroundMuted} />
+                  </View>
+                )}
+              </Pressable>
+            </View>
+          }
           open={open}
           onOpenChange={setOpen}
         >
@@ -1718,7 +1783,7 @@ export function createProcessMonitorFooterItem(client: PluginClientContext) {
               />
             ) : null}
           </Modal.Content>
-        </Modal>
+        </ForkModal>
       </TooltipThemeProvider>
     );
   };
@@ -1757,6 +1822,7 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
     label: string;
     tone: "warning" | "muted";
     accessibilityLabel: string;
+    tooltip: string;
     modalOptions: OpenModalOptions;
   };
 
@@ -1766,6 +1832,7 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
       label: `${badge.count} lingering`,
       tone: "warning",
       accessibilityLabel: `Inspect ${pluralize(badge.count, "lingering process", "lingering processes")}`,
+      tooltip: `${pluralize(badge.count, "lingering process", "lingering processes")} still running after session closed. Click to inspect.`,
       modalOptions: {
         scope: { kind: "workspace", workspaceId },
         expandLingeringWorkspaceId: workspaceId,
@@ -1782,6 +1849,7 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
       label: usageLabel,
       tone: "muted",
       accessibilityLabel: `Inspect ${summaryParts.join(", ")} in workspace`,
+      tooltip: `${summaryParts.join(", ")} in this workspace. Click to inspect.`,
       modalOptions: {
         scope: { kind: "workspace", workspaceId },
         expandWorkspaceId: workspaceId,
@@ -1790,25 +1858,25 @@ export const WorkspaceProcessBadge = memo(function WorkspaceProcessBadge({
   }
 
   return (
-    <NativeTooltip title={badgeConfig.accessibilityLabel}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={badgeConfig.accessibilityLabel}
-        onPress={(e) => {
-          e?.stopPropagation?.();
-          requestProcessMonitorModal(badgeConfig.modalOptions);
-        }}
-      >
-        {({ pressed }) => (
-          <View style={{ opacity: pressed ? 0.68 : 1 }}>
-            <WorkspaceRowBadge
-              icon={badgeConfig.icon}
-              label={badgeConfig.label}
-              tone={badgeConfig.tone}
-            />
-          </View>
-        )}
-      </Pressable>
-    </NativeTooltip>
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={badgeConfig.accessibilityLabel}
+      onPress={(e) => {
+        e?.stopPropagation?.();
+        requestProcessMonitorModal(badgeConfig.modalOptions);
+      }}
+    >
+      {({ pressed }) => (
+        <View style={{ opacity: pressed ? 0.68 : 1 }}>
+          <ForkWorkspaceRowBadge
+            icon={badgeConfig.icon}
+            label={badgeConfig.label}
+            tone={badgeConfig.tone}
+            tooltip={badgeConfig.tooltip}
+            accessibilityLabel={badgeConfig.accessibilityLabel}
+          />
+        </View>
+      )}
+    </Pressable>
   );
 });
